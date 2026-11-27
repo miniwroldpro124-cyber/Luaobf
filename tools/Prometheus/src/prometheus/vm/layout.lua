@@ -1,0 +1,229 @@
+-- v8.0 Per-build opcode permutation, per-opcode operand permutations,
+-- 9 unified structural _hmode clusters (46/57 base opcodes), polymorphic
+-- prototype field layouts (9..10 slots incl. pseed + dummy fields), and decoys.
+-- Compiler IR stays semantic.
+local opcodes = require('prometheus.vm.opcodes')
+local shuffle = require('prometheus.util').shuffle
+
+local realFields = {
+    'code',
+    'constants',
+    'captures',
+    'params',
+    'vararg',
+    'maxRegister',
+    'children',
+    'pseed',
+}
+
+local superNames = {
+    'LOAD_GETTABLE',
+    'LOAD_SETTABLE',
+    'LOAD_LOAD',
+    'MOVE_MOVE',
+    'MOVE_CLEAR',
+    'GETUP_LOAD',
+    'GLOBAL_MOVE',
+}
+
+-- 9 unified structural & operator clusters (46 base opcodes with AST-identical leaves)
+local clusterDefs = {
+    bin   = {'ADD', 'SUB', 'MUL', 'DIV', 'IDIV', 'MOD', 'POW', 'CONCAT'},
+    rel   = {'LT', 'LE', 'GT', 'GE', 'EQ', 'NE'},
+    una   = {'NOT', 'NEG', 'LEN'},
+    rd    = {'LOAD', 'GLOBAL', 'GETUP', 'GETTABLE', 'GETCELL', 'MOVE'},
+    wr    = {'SETGLOBAL', 'SETUP', 'SETTABLE', 'SETCELL', 'TABLE'},
+    br    = {'JMP', 'JTRUE', 'JFALSE'},
+    call  = {'CALL', 'CALL0', 'CALL1', 'CALL2', 'CALL3'},
+    tcall = {'TAILCALL', 'TAILCALL0', 'TAILCALL1', 'TAILCALL2', 'TAILCALL3'},
+    ret   = {'RETURN', 'RETURN0', 'RETURN1', 'RETURN2', 'RETURN3'},
+}
+
+local maxBaseId = 0
+for _, id in pairs(opcodes) do
+    if id > maxBaseId then maxBaseId = id end
+end
+
+local superOpcodes = {}
+for idx, name in ipairs(superNames) do
+    superOpcodes[name] = maxBaseId + idx
+end
+
+local NUM_DECOY_VARIANTS = 12
+local NUM_FORMAT_GROUPS = 4
+
+local function allSlotPermutations()
+    local base = {2, 3, 4, 5}
+    local out = {}
+    local function permute(k)
+        if k == 4 then
+            out[#out + 1] = {base[1], base[2], base[3], base[4]}
+            return
+        end
+        for i = k, 4 do
+            base[k], base[i] = base[i], base[k]
+            permute(k + 1)
+            base[k], base[i] = base[i], base[k]
+        end
+    end
+    permute(1)
+    return out
+end
+
+local Layout = {
+    SUPER_NAMES = superNames,
+    SUPER_OPCODES = superOpcodes,
+    CLUSTER_DEFS = clusterDefs,
+    NUM_DECOY_VARIANTS = NUM_DECOY_VARIANTS,
+}
+Layout.__index = Layout
+
+function Layout.new(seed)
+    if seed ~= nil then
+        math.randomseed(seed)
+    end
+    -- Discard initial low-entropy MSVCRT rand() draws after math.randomseed on Windows.
+    for _ = 1, 8 do math.random() end
+
+    local entries = {}
+    for name, id in pairs(opcodes) do
+        entries[#entries + 1] = {name = name, id = id, kind = 'base'}
+    end
+    for _, name in ipairs(superNames) do
+        entries[#entries + 1] = {name = name, id = superOpcodes[name], kind = 'super'}
+    end
+    table.sort(entries, function(left, right) return left.id < right.id end)
+
+    -- Allocate 4..6 per-build decoy opcodes with distinct handler variants.
+    local decoyCount = math.random(4, 6)
+    local variantPool = {}
+    for v = 1, NUM_DECOY_VARIANTS do variantPool[v] = v end
+    shuffle(variantPool)
+
+    local decoySpecs = {}
+    for d = 1, decoyCount do
+        local dName = 'DECOY_' .. tostring(d)
+        decoySpecs[dName] = variantPool[d]
+        entries[#entries + 1] = {name = dName, id = nil, kind = 'decoy'}
+    end
+
+    -- Shuffle entry assignment order and draw distinct opcode IDs in 1..250.
+    shuffle(entries)
+    local idPool = {}
+    for codeId = 1, 250 do idPool[codeId] = codeId end
+    shuffle(idPool)
+
+    -- Select 4 pairwise-distinct permutations of operand slots {2, 3, 4, 5}.
+    local perms24 = shuffle(allSlotPermutations())
+    local formatPerms = {}
+    for g = 1, NUM_FORMAT_GROUPS do
+        local p = perms24[g]
+        formatPerms[g] = {p[1], p[2], p[3], p[4]}
+    end
+
+    local layout = setmetatable({
+        opcodes = {},
+        ids = {},
+        names = {},
+        operands = {formatPerms[1][1], formatPerms[1][2], formatPerms[1][3], formatPerms[1][4]},
+        formatPerms = formatPerms,
+        opcodeFormatGroup = {},
+        opcodeOperands = {},
+        operandsBySemantic = {},
+        operandsById = {},
+        superOpcodes = superOpcodes,
+        decoys = {},
+        decoySpecs = decoySpecs,
+        decoyCount = decoyCount,
+        clusters = {},
+        hmodeById = {},
+    }, Layout)
+
+    for i, entry in ipairs(entries) do
+        local assignedId = idPool[i]
+        local fmtGroup = ((i - 1) % NUM_FORMAT_GROUPS) + 1
+        local p = formatPerms[fmtGroup]
+        local permCopy = {p[1], p[2], p[3], p[4]}
+
+        layout.opcodes[entry.name] = assignedId
+        layout.names[assignedId] = entry.name
+        layout.opcodeFormatGroup[entry.name] = fmtGroup
+        layout.opcodeOperands[entry.name] = permCopy
+        layout.operandsById[assignedId] = permCopy
+
+        if entry.id ~= nil then
+            layout.ids[entry.id] = assignedId
+            layout.operandsBySemantic[entry.id] = permCopy
+        else
+            layout.decoys[entry.name] = assignedId
+        end
+    end
+
+    -- Assign per-build shuffled sub-mode codes for each of the 9 unified clusters.
+    local clusterOrder = {'bin', 'rel', 'una', 'rd', 'wr', 'br', 'call', 'tcall', 'ret'}
+    for _, cname in ipairs(clusterOrder) do
+        local ops = clusterDefs[cname]
+        local subPool = {}
+        for m = 1, #ops do subPool[m] = m end
+        shuffle(subPool)
+        local cmap = {}
+        for idx, opName in ipairs(ops) do
+            local mcode = subPool[idx]
+            cmap[opName] = mcode
+            local opId = layout.opcodes[opName]
+            if opId then
+                layout.hmodeById[opId] = mcode
+            end
+        end
+        layout.clusters[cname] = cmap
+    end
+
+    -- Give decoy opcodes realistic sub-mode entries in 1..8.
+    for _, dId in pairs(layout.decoys) do
+        layout.hmodeById[dId] = math.random(1, 8)
+    end
+
+    -- Polymorphic prototype table shape (8 real fields + 1..3 randomized dummy fields = 9..11 slots).
+    local dummyCount = math.random(1, 3)
+    local totalSlots = #realFields + dummyCount
+    local fieldSlots = {}
+    for s = 1, totalSlots do fieldSlots[s] = s end
+    shuffle(fieldSlots)
+
+    layout.fields = {}
+    for idx, name in ipairs(realFields) do
+        layout.fields[name] = fieldSlots[idx]
+    end
+    layout.dummyFields = {}
+    local dummyKindPool = {'num', 'bool', 'tbl', 'fn'}
+    for d = 1, dummyCount do
+        layout.dummyFields[d] = {
+            slot = fieldSlots[#realFields + d],
+            kind = dummyKindPool[math.random(1, #dummyKindPool)],
+        }
+    end
+    layout.protoFieldCount = totalSlots
+
+    -- Packed vararg/return tuples use dense [0] = count, 1..count = values.
+    layout.countKey = 0
+    return layout
+end
+
+function Layout:encode(instruction)
+    local semId = instruction[1]
+    local opId = self.ids[semId] or semId
+    local perm = self.operandsBySemantic[semId] or self.operandsById[opId] or self.operands
+    local encoded = {opId}
+    local length = 1
+    for operand = 2, #instruction do
+        local value = instruction[operand]
+        if value ~= nil then
+            local slot = assert(perm[operand - 1], 'Missing VM operand slot')
+            encoded[slot] = value
+            if slot > length then length = slot end
+        end
+    end
+    return encoded, length
+end
+
+return Layout

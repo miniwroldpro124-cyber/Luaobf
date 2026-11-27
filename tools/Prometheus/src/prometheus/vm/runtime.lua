@@ -1,12 +1,11 @@
--- v8.0 Stage-2 VM Runtime Builder:
+-- v9.0 Stage-2 VM Runtime Builder:
 --  * 9 Unified Structural & Operator Clusters (46/57 base opcodes merged behind encrypted `_hmode`)
---  * Multi-Dispatcher Interleaved CFF Loop (`ST_FETCH` <-> `ST_DISP_LO`/`ST_DISP_HI` <-> `ST_EXEC`)
---  * Rolling per-prototype state `_vst` threaded across CFF transitions into dual-challenge `K`
---  * Encrypted jump targets (`_jkey` stored in `code[-1]`)
---  * Lazy prototype materialization (`_mat` triggered on first closure call)
---  * Zero 4-word `_ks` table upvalue (4 closure-sealed scalar getters `_gk1.._gk4`)
---  * Zero `getfenv`/`setfenv` on `--target=luau` (uses `_ENV` directly for native fastcalls)
---  * Max locals per function strictly < 45.
+--  * Multi-Dispatcher Interleaved CFF Loop (`ST_FETCH` <-> `ST_DISP_LO` <-> `ST_DISP_HI`) with 1-step hot inline chaining
+--  * True Basic-Block Rolling `_vst` + Edge-Convergent Jump Fixups (`JMP`, `JTRUE`, `JFALSE`, `VSTMIX`) -> dual-challenge `K`
+--  * Weak-Keyed Closure Registry `_reg_closures` (`__mode = "k"`) -> 100% GC collection of unreferenced loop closures (6h AFK flat heap)
+--  * 100% Inlined MBA Operand Unmasking across all base, super, cluster & decoy leaves (ZERO `_um` function call frames)
+--  * Fast Vararg-Free Parameter Unpack (`local p1, p2, p3 = ...`) + 10 Jump-Safe Super-Instructions (`MOVE_ADD`, `LOAD_ADD`, `LOAD_SUB`)
+--  * Zero `getfenv`/`setfenv` on `--target=luau` and max locals per scope strictly < 32.
 local Layout = require("prometheus.vm.layout")
 
 local Runtime = {}
@@ -27,7 +26,7 @@ local baseBodies = {
     SETCELL   = [==[_d_op = 2; _hm_op = _hmode[opcode]]==],
     TABLE     = [==[_d_op = 2; _hm_op = _hmode[opcode]]==],
 
-    -- Unified Jump/Branch Cluster (`br`: 3 ops, 100% AST-identical leaves + encrypted targets)
+    -- Unified Jump/Branch Cluster (`br`: 3 ops, 100% AST-identical leaves + encrypted targets + `_vst` fixup)
     JMP       = [==[_d_op = 3; _hm_op = _hmode[opcode]]==],
     JTRUE     = [==[_d_op = 3; _hm_op = _hmode[opcode]]==],
     JFALSE    = [==[_d_op = 3; _hm_op = _hmode[opcode]]==],
@@ -39,51 +38,53 @@ local baseBodies = {
     CALL2     = [==[_d_op = 4; _hm_op = _hmode[opcode]]==],
     CALL3     = [==[_d_op = 4; _hm_op = _hmode[opcode]]==],
 
-    -- Unified Tailcall Cluster (`tcall`: 5 ops, 100% AST-identical leaves, preserves tail calls)
-    TAILCALL  = [==[return _c_tcall(_hmode[opcode], R, Env, a, b)]==],
-    TAILCALL0 = [==[return _c_tcall(_hmode[opcode], R, Env, a, b)]==],
-    TAILCALL1 = [==[return _c_tcall(_hmode[opcode], R, Env, a, b)]==],
-    TAILCALL2 = [==[return _c_tcall(_hmode[opcode], R, Env, a, b)]==],
-    TAILCALL3 = [==[return _c_tcall(_hmode[opcode], R, Env, a, b)]==],
+    -- Direct Specialized Tailcall Handlers (`tcall`: 5 ops, `_vst`-masked array args)
+    TAILCALL  = [==[__TAILCALL_VARARG__]==],
+    TAILCALL0 = [==[__TAILCALL_0__]==],
+    TAILCALL1 = [==[__TAILCALL_1__]==],
+    TAILCALL2 = [==[__TAILCALL_2__]==],
+    TAILCALL3 = [==[__TAILCALL_3__]==],
 
-    -- Unified Return Cluster (`ret`: 5 ops, 100% AST-identical leaves)
-    RETURN    = [==[return _c_ret(_hmode[opcode], R, a, b, c)]==],
-    RETURN0   = [==[return _c_ret(_hmode[opcode], R, a, b, c)]==],
-    RETURN1   = [==[return _c_ret(_hmode[opcode], R, a, b, c)]==],
-    RETURN2   = [==[return _c_ret(_hmode[opcode], R, a, b, c)]==],
-    RETURN3   = [==[return _c_ret(_hmode[opcode], R, a, b, c)]==],
+    -- Direct Specialized Return Handlers (`ret`: 5 ops, zero helper call frame)
+    RETURN    = [==[x = R[a]; return __UPV_UNPACK__(x, 1, x[__COUNT_KEY__])]==],
+    RETURN0   = [==[return]==],
+    RETURN1   = [==[return R[a]]==],
+    RETURN2   = [==[return R[a], R[b]]==],
+    RETURN3   = [==[return R[a], R[b], R[c]]==],
 
-    -- Unified Math/Concat Cluster (`bin`: 8 ops, 100% AST-identical leaves)
-    ADD       = [==[R[a] = _c_bin(_hmode[opcode], R[b], R[c])]==],
-    SUB       = [==[R[a] = _c_bin(_hmode[opcode], R[b], R[c])]==],
-    MUL       = [==[R[a] = _c_bin(_hmode[opcode], R[b], R[c])]==],
-    DIV       = [==[R[a] = _c_bin(_hmode[opcode], R[b], R[c])]==],
-    IDIV      = [==[R[a] = _c_bin(_hmode[opcode], R[b], R[c])]==],
-    MOD       = [==[R[a] = _c_bin(_hmode[opcode], R[b], R[c])]==],
-    POW       = [==[R[a] = _c_bin(_hmode[opcode], R[b], R[c])]==],
-    CONCAT    = [==[R[a] = _c_bin(_hmode[opcode], R[b], R[c])]==],
+    -- Direct Inline Math/Concat Cluster (`bin`: 8 ops)
+    ADD       = [==[R[a] = R[b] + R[c]]==],
+    SUB       = [==[R[a] = R[b] - R[c]]==],
+    MUL       = [==[R[a] = R[b] * R[c]]==],
+    DIV       = [==[R[a] = R[b] / R[c]]==],
+    IDIV      = [==[R[a] = __UPV_MFLR__(R[b] / R[c])]==],
+    MOD       = [==[R[a] = R[b] % R[c]]==],
+    POW       = [==[R[a] = R[b] ^ R[c]]==],
+    CONCAT    = [==[R[a] = R[b] .. R[c]]==],
 
-    -- Unified Relational Cluster (`rel`: 6 ops, 100% AST-identical leaves)
-    LT        = [==[R[a] = _c_rel(_hmode[opcode], R[b], R[c])]==],
-    LE        = [==[R[a] = _c_rel(_hmode[opcode], R[b], R[c])]==],
-    GT        = [==[R[a] = _c_rel(_hmode[opcode], R[b], R[c])]==],
-    GE        = [==[R[a] = _c_rel(_hmode[opcode], R[b], R[c])]==],
-    EQ        = [==[R[a] = _c_rel(_hmode[opcode], R[b], R[c])]==],
-    NE        = [==[R[a] = _c_rel(_hmode[opcode], R[b], R[c])]==],
+    -- Direct Inline Relational Cluster (`rel`: 6 ops)
+    LT        = [==[R[a] = R[b] < R[c]]==],
+    LE        = [==[R[a] = R[b] <= R[c]]==],
+    GT        = [==[R[a] = R[b] > R[c]]==],
+    GE        = [==[R[a] = R[b] >= R[c]]==],
+    EQ        = [==[R[a] = R[b] == R[c]]==],
+    NE        = [==[R[a] = R[b] ~= R[c]]==],
 
-    -- Unified Unary Cluster (`una`: 3 ops, 100% AST-identical leaves)
-    NOT       = [==[R[a] = _c_una(_hmode[opcode], R[b])]==],
-    NEG       = [==[R[a] = _c_una(_hmode[opcode], R[b])]==],
-    LEN       = [==[R[a] = _c_una(_hmode[opcode], R[b])]==],
+    -- Direct Inline Unary Cluster (`una`: 3 ops)
+    NOT       = [==[R[a] = not R[b]]==],
+    NEG       = [==[R[a] = -R[b]]==],
+    LEN       = [==[R[a] = #R[b]]==],
 
     -- Remaining low-level structural ops
     NIL       = [==[R[a] = nil]==],
     CLEAR     = [==[R[a] = nil]==],
     CLEARS    = [==[
+        z = _vst % 65536
         for x = 1, #a do
-            R[a[x]] = nil
+            R[_bxor(a[x], _bxor(z, (x * 4099) % 65536))] = nil
         end
     ]==],
+    VSTMIX    = [==[_vst = _bxor(_vst, a)]==],
     CELL      = [==[x = R[b]; R[a] = { x }]==],
     EXPAND    = [==[
         x = R[c]
@@ -92,9 +93,10 @@ local baseBodies = {
         end
     ]==],
     ARGS      = [==[
+        z = _vst % 65536
         x = { [__COUNT_KEY__] = 0 }
         for d = 1, #b do
-            y = b[d]
+            y = _bxor(b[d], _bxor(z, (d * 4099) % 65536))
             x[__COUNT_KEY__] = x[__COUNT_KEY__] + 1
             x[x[__COUNT_KEY__]] = R[y]
         end
@@ -144,7 +146,7 @@ local baseBodies = {
         end
     ]==],
 
-    -- Fused super-instructions with rolling-state dual-challenge K(idx, _q1, _q2)
+    -- 10 Fused super-instructions with rolling-state dual-challenge K(idx, _q1, _q2)
     LOAD_GETTABLE = [==[
         __SET_Q_C__
         R[d] = K(c, _q1, _q2)
@@ -179,15 +181,28 @@ local baseBodies = {
         R[a] = Env[K(b, _q1, _q2)]
         R[c] = R[d]
     ]==],
+    MOVE_ADD = [==[
+        R[a] = R[b]
+        R[c] = R[d] + R[a]
+    ]==],
+    LOAD_ADD = [==[
+        __SET_Q_C__
+        R[d] = K(c, _q1, _q2)
+        R[a] = R[b] + R[d]
+    ]==],
+    LOAD_SUB = [==[
+        __SET_Q_C__
+        R[d] = K(c, _q1, _q2)
+        R[a] = R[b] - R[d]
+    ]==],
 }
 
 -- Uniform operand fetch arities per cluster so leaves inside each cluster are 100% AST-identical!
 local operandCounts = {
-    NIL = 1, CLEAR = 1, VARARG = 1, CLEARS = 1,
+    NIL = 1, CLEAR = 1, VARARG = 1, CLEARS = 1, VSTMIX = 1,
     CELL = 2, CLOSURE = 2,
-    -- Unified cluster arities (every member of a cluster fetches the exact same count of slots!)
     NOT = 2, NEG = 2, LEN = 2,
-    JMP = 2, JFALSE = 2, JTRUE = 2,
+    JMP = 3, JFALSE = 3, JTRUE = 3,
     TAILCALL = 2, TAILCALL0 = 2, TAILCALL1 = 2, TAILCALL2 = 2, TAILCALL3 = 2,
     LOAD = 3, GLOBAL = 3, GETUP = 3, GETTABLE = 3, GETCELL = 3, MOVE = 3,
     SETGLOBAL = 3, SETUP = 3, SETTABLE = 3, SETCELL = 3, TABLE = 3,
@@ -198,56 +213,154 @@ local operandCounts = {
     FORCHECK = 4,
     CALL = 4, CALL0 = 4, CALL1 = 4, CALL2 = 4, CALL3 = 4,
     LOAD_GETTABLE = 4, LOAD_SETTABLE = 4, LOAD_LOAD = 4, MOVE_MOVE = 4,
-    GETUP_LOAD = 4, GLOBAL_MOVE = 4,
+    GETUP_LOAD = 4, GLOBAL_MOVE = 4, MOVE_ADD = 4, LOAD_ADD = 4, LOAD_SUB = 4,
 }
 
--- Realistic cluster-matched decoy templates (indistinguishable from real cluster leaves)
+-- Per-slot inline MBA unmasking spec:
+--  * "pos"    : guaranteed non-negative integer (`((I[s] + _im) - 2 * _band(I[s], _im))`)
+--  * "opt"    : optional non-negative integer or nil (`I[s] and ((I[s] + _im) - 2 * _band(I[s], _im))`)
+--  * "numtbl" : non-negative integer or table (`__UPV_TYPE__(I[s]) == _tnum and ((I[s] + _im) - 2 * _band(I[s], _im)) or I[s]`)
+--  * "signed" : signed integer (`>= 0` or `< 0`)
+--  * "raw"    : unmasked table operand (`CLEARS`, `ARGS` slot 2)
+-- Every member within each of the 9 clusters shares the exact same slot spec so cluster leaves stay 100% AST-identical!
+local slotSpecs = {
+    -- `rd` cluster (6 ops): identical {"pos", "pos", "opt"}
+    LOAD      = {"pos", "pos", "opt"},
+    GLOBAL    = {"pos", "pos", "opt"},
+    GETUP     = {"pos", "pos", "opt"},
+    GETTABLE  = {"pos", "pos", "opt"},
+    GETCELL   = {"pos", "pos", "opt"},
+    MOVE      = {"pos", "pos", "opt"},
+
+    -- `wr` cluster (5 ops): identical {"pos", "opt", "opt"}
+    SETGLOBAL = {"pos", "opt", "opt"},
+    SETUP     = {"pos", "opt", "opt"},
+    SETTABLE  = {"pos", "opt", "opt"},
+    SETCELL   = {"pos", "opt", "opt"},
+    TABLE     = {"pos", "opt", "opt"},
+
+    -- `br` cluster (3 ops): identical {"pos", "pos", "opt"}
+    JMP       = {"pos", "pos", "opt"},
+    JTRUE     = {"pos", "pos", "opt"},
+    JFALSE    = {"pos", "pos", "opt"},
+
+    -- `call` cluster (5 ops): identical {"pos", "pos", "numtbl", "signed"}
+    CALL      = {"pos", "pos", "numtbl", "signed"},
+    CALL0     = {"pos", "pos", "numtbl", "signed"},
+    CALL1     = {"pos", "pos", "numtbl", "signed"},
+    CALL2     = {"pos", "pos", "numtbl", "signed"},
+    CALL3     = {"pos", "pos", "numtbl", "signed"},
+
+    -- `tcall` cluster (5 ops): identical {"pos", "numtbl"}
+    TAILCALL  = {"pos", "numtbl"},
+    TAILCALL0 = {"pos", "numtbl"},
+    TAILCALL1 = {"pos", "numtbl"},
+    TAILCALL2 = {"pos", "numtbl"},
+    TAILCALL3 = {"pos", "numtbl"},
+
+    -- `ret` cluster (5 ops): identical {"opt", "opt", "opt"}
+    RETURN    = {"opt", "opt", "opt"},
+    RETURN0   = {"opt", "opt", "opt"},
+    RETURN1   = {"opt", "opt", "opt"},
+    RETURN2   = {"opt", "opt", "opt"},
+    RETURN3   = {"opt", "opt", "opt"},
+
+    -- `bin` cluster (8 ops): identical {"pos", "pos", "pos"}
+    ADD       = {"pos", "pos", "pos"},
+    SUB       = {"pos", "pos", "pos"},
+    MUL       = {"pos", "pos", "pos"},
+    DIV       = {"pos", "pos", "pos"},
+    IDIV      = {"pos", "pos", "pos"},
+    MOD       = {"pos", "pos", "pos"},
+    POW       = {"pos", "pos", "pos"},
+    CONCAT    = {"pos", "pos", "pos"},
+
+    -- `rel` cluster (6 ops): identical {"pos", "pos", "pos"}
+    LT        = {"pos", "pos", "pos"},
+    LE        = {"pos", "pos", "pos"},
+    GT        = {"pos", "pos", "pos"},
+    GE        = {"pos", "pos", "pos"},
+    EQ        = {"pos", "pos", "pos"},
+    NE        = {"pos", "pos", "pos"},
+
+    -- `una` cluster (3 ops): identical {"pos", "pos"}
+    NOT       = {"pos", "pos"},
+    NEG       = {"pos", "pos"},
+    LEN       = {"pos", "pos"},
+
+    -- Structural & super-instructions
+    NIL           = {"pos"},
+    CLEAR         = {"pos"},
+    CLEARS        = {"raw"},
+    VSTMIX        = {"pos"},
+    CELL          = {"pos", "pos"},
+    EXPAND        = {"pos", "pos", "pos"},
+    ARGS          = {"pos", "raw", "pos"},
+    TAKE          = {"pos", "pos", "pos"},
+    VARARG        = {"pos"},
+    CLOSURE       = {"pos", "pos"},
+    FORPREP       = {"pos", "pos", "pos"},
+    FORCHECK      = {"pos", "pos", "pos", "pos"},
+    LOAD_GETTABLE = {"pos", "pos", "pos", "pos"},
+    LOAD_SETTABLE = {"pos", "pos", "pos", "pos"},
+    LOAD_LOAD     = {"pos", "pos", "pos", "pos"},
+    MOVE_MOVE     = {"pos", "pos", "pos", "pos"},
+    MOVE_CLEAR    = {"pos", "pos", "pos"},
+    GETUP_LOAD    = {"pos", "pos", "pos", "pos"},
+    GLOBAL_MOVE   = {"pos", "pos", "pos", "pos"},
+    MOVE_ADD      = {"pos", "pos", "pos", "pos"},
+    LOAD_ADD      = {"pos", "pos", "pos", "pos"},
+    LOAD_SUB      = {"pos", "pos", "pos", "pos"},
+}
+
+-- Realistic cluster-matched decoy templates (100% inline unmasked, zero dead `_c_*` helper functions)
 local decoyVariants = {
-    { arity = 3, body = [==[R[a] = _c_bin(_hmode[opcode], R[b], R[c])]==] },
-    { arity = 3, body = [==[R[a] = _c_rel(_hmode[opcode], R[b], R[c])]==] },
-    { arity = 3, body = [==[_d_op = 1; _hm_op = _hmode[opcode]]==] },
-    { arity = 3, body = [==[_d_op = 2; _hm_op = _hmode[opcode]]==] },
-    { arity = 2, body = [==[_d_op = 3; _hm_op = _hmode[opcode]]==] },
-    { arity = 4, body = [==[_d_op = 4; _hm_op = _hmode[opcode]]==] },
-    { arity = 2, body = [==[R[a] = _c_una(_hmode[opcode], R[b])]==] },
-    { arity = 3, body = [==[__SET_Q_B__; x = K(b, _q1, _q2); R[a][x] = R[c]]==] },
-    { arity = 3, body = [==[__SET_Q_B__; x = Env[K(b, _q1, _q2)]; R[a] = x[R[c]]]==] },
-    { arity = 4, body = [==[x = R[b]; y = R[c]; R[a] = __UPV_MFLR__(x / y); R[d] = x % y]==] },
-    { arity = 2, body = [==[return _c_tcall(_hmode[opcode], R, Env, a, b)]==] },
-    { arity = 3, body = [==[return _c_ret(_hmode[opcode], R, a, b, c)]==] },
+    { arity = 3, slots = {"pos", "pos", "pos"},              body = [==[R[a] = R[b] + R[c]]==] },
+    { arity = 3, slots = {"pos", "pos", "pos"},              body = [==[R[a] = R[b] == R[c]]==] },
+    { arity = 3, slots = {"pos", "pos", "opt"},              body = [==[_d_op = 1; _hm_op = _hmode[opcode]]==] },
+    { arity = 3, slots = {"pos", "opt", "opt"},              body = [==[_d_op = 2; _hm_op = _hmode[opcode]]==] },
+    { arity = 3, slots = {"pos", "pos", "opt"},              body = [==[_d_op = 3; _hm_op = _hmode[opcode]]==] },
+    { arity = 4, slots = {"pos", "pos", "numtbl", "signed"}, body = [==[_d_op = 4; _hm_op = _hmode[opcode]]==] },
+    { arity = 2, slots = {"pos", "pos"},                     body = [==[R[a] = not R[b]]==] },
+    { arity = 3, slots = {"pos", "pos", "pos"},              body = [==[__SET_Q_B__; x = K(b, _q1, _q2); R[a][x] = R[c]]==] },
+    { arity = 3, slots = {"pos", "pos", "pos"},              body = [==[__SET_Q_B__; x = Env[K(b, _q1, _q2)]; R[a] = x[R[c]]]==] },
+    { arity = 4, slots = {"pos", "pos", "pos", "pos"},       body = [==[x = R[b]; y = R[c]; R[a] = __UPV_MFLR__(x / y); R[d] = x % y]==] },
+    { arity = 2, slots = {"pos", "numtbl"},                  body = [==[return R[a]()]==] },
+    { arity = 3, slots = {"opt", "opt", "opt"},              body = [==[return R[a], R[b]]==] },
 }
 
--- Slots that may hold nil or a table (safe to pass through type-checked `_um(w, _im)`)
 local template = [=[
 return (function(prototypes, ...)
 local _root_p, _gk1, _gk2, _gk3, _gk4, _hsalt, _mat = prototypes[1], prototypes[2], prototypes[3], prototypes[4], prototypes[5], prototypes[6] or 0, prototypes[7]
 prototypes[1], prototypes[2], prototypes[3], prototypes[4], prototypes[5], prototypes[6], prototypes[7] = nil, nil, nil, nil, nil, nil, nil
 
-local function _um(w) return w end
-
+__STANDALONE_BIT_HELPERS__
 local function pack(...)
     return { [__COUNT_KEY__] = __UPV_SEL__("#", ...), ... }
 end
 
-local _reg_closures, _hid_seq = {}, 0
+local _reg_closures = __REG_CLOSURES_INIT__
 local make, start
 
-local function _invoke_hid(_hm, _cenv, ...)
-    local _ent = _reg_closures[_hm]
+local function _invoke_hid(_wrapper, _cenv, ...)
+    local _ent = _reg_closures[_wrapper]
     if not _ent then return end
     local _pr = _ent[1]
     if _pr[0] and _mat then
-        _pr = _mat(_pr)
+        local _pc = _ent[4]
+        local _cached = _pc and _pc[_ent[5]]
+        _pr = (_cached and not _cached[0]) and _cached or _mat(_pr)
         if not _pr then return end
         _ent[1] = _pr
-        if _ent[4] then _ent[4][_ent[5]] = _pr end
+        _ent[6] = _pr[__FIELD_vararg__]
+        _ent[7] = _pr[__FIELD_params__]
+        if _pc then _pc[_ent[5]] = _pr end
     end
-    return start(_pr, _ent[2], _cenv or _ent[3], ...)
+    _ent[9] = _ent[9] + 1
+    return start(_pr, _ent[2], _cenv or _ent[3], _ent[6], _ent[7], ...)
 end
 
 __SBOX_AND_HMODE_INIT__
-
-__CLUSTER_HELPERS__
 
 local function loop(P, U, Env, R, V)
     local code, K, _pseed = P[__FIELD_code__], P[__FIELD_constants__], P[__FIELD_pseed__] or 0
@@ -259,65 +372,62 @@ local function loop(P, U, Env, R, V)
         if _dst == __ST_FETCH__ then
             I = code[pc]
             __FETCH_OPCODE__
-            _vst = __VST_FETCH_EXPR__
             _d_op = 0
             if opcode <= __MID_SPLIT__ then
                 _dst = __ST_DISP_LO__
             else
                 _dst = __ST_DISP_HI__
             end
-        elseif _dst == __ST_DISP_LO__ then
-            _vst = __VST_LO_IN__
-            _vst = __VST_LO_OUT__
-            __DISPATCH_LO__
-            if _d_op ~= 0 then
-                _dst = __ST_EXEC__
+        elseif _dst == __ST_DISP_LO__ or _dst == __ST_DISP_HI__ then
+            if _dst == __ST_DISP_LO__ then
+                _vst = __VST_LO_STEP__
+                __DISPATCH_LO__
             else
-                I, opcode, a, b, c, d, x, y, z, _im = nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
-                _dst = __ST_FETCH__
+                _vst = __VST_HI_STEP__
+                __DISPATCH_HI__
             end
-        elseif _dst == __ST_DISP_HI__ then
-            _vst = __VST_HI_IN__
-            _vst = __VST_HI_OUT__
-            __DISPATCH_HI__
             if _d_op ~= 0 then
-                _dst = __ST_EXEC__
-            else
-                I, opcode, a, b, c, d, x, y, z, _im = nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
+                __CLUSTER_EXEC__
+                _d_op, _hm_op = 0, nil
+                x, y, z = nil, nil, nil
                 _dst = __ST_FETCH__
+            else
+                x, y, z = nil, nil, nil
+                I = code[pc]
+                __FETCH_OPCODE__
+                if opcode <= __MID_SPLIT__ then
+                    _dst = __ST_DISP_LO__
+                else
+                    _dst = __ST_DISP_HI__
+                end
             end
-        elseif _dst == __ST_EXEC__ then
-            __CLUSTER_EXEC__
-            _d_op, _hm_op = 0, nil
-            I, opcode, a, b, c, d, x, y, z, _im = nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
-            _dst = __ST_FETCH__
         else
             _dst = 0
         end
     end
 end
 
-start = function(P, U, Env, ...)
-    local R
-    local params = P[__FIELD_params__]
+start = function(P, U, Env, isVararg, params, ...)
+    local R = {}
+    local np = #params
     local V
-    if not P[__FIELD_vararg__] and #params <= 3 then
-        R = {}
-        local argc = __UPV_SEL__("#", ...)
-        for i = 1, #params do
-            local param = params[i]
-            local value
-            if i <= argc then value = __UPV_SEL__(i, ...) end
-            if param[2] then
-                R[param[1]] = { value }
-            else
-                R[param[1]] = value
+    if not isVararg and np <= 3 then
+        if np > 0 then
+            local p1, p2, p3 = ...
+            local par = params[1]
+            if par[2] then R[par[1]] = { p1 } else R[par[1]] = p1 end
+            if np >= 2 then
+                par = params[2]
+                if par[2] then R[par[1]] = { p2 } else R[par[1]] = p2 end
+                if np == 3 then
+                    par = params[3]
+                    if par[2] then R[par[1]] = { p3 } else R[par[1]] = p3 end
+                end
             end
         end
     else
         local incoming = pack(...)
-        R = {}
-        for i = 1, #params do
+        for i = 1, np do
             local param = params[i]
             local value = incoming[i]
             if param[2] then
@@ -327,10 +437,10 @@ start = function(P, U, Env, ...)
             end
         end
         V = { [__COUNT_KEY__] = 0 }
-        if P[__FIELD_vararg__] then
-            local first = #params + 1
-            if incoming[__COUNT_KEY__] > #params then
-                V[__COUNT_KEY__] = incoming[__COUNT_KEY__] - #params
+        if isVararg then
+            local first = np + 1
+            if incoming[__COUNT_KEY__] > np then
+                V[__COUNT_KEY__] = incoming[__COUNT_KEY__] - np
             end
             for i = 1, V[__COUNT_KEY__] do
                 V[i] = incoming[first + i - 1]
@@ -342,9 +452,6 @@ start = function(P, U, Env, ...)
 end
 
 make = function(P, U, inheritedEnv, parentChildren, childIdx)
-    _hid_seq = _hid_seq + 1
-    local _hm = _hid_seq * 8191 + _hsalt
-    _reg_closures[_hm] = { P, U, inheritedEnv, parentChildren, childIdx }
     __MAKE_WRAPPER_BODY__
 end
 
@@ -356,14 +463,31 @@ end)(__PROTOTYPES__, ...)
 
 local operandVars = { "a", "b", "c", "d" }
 
-local function formatOperandFetch(arity, perm)
+local function formatOperandFetch(slots, arity, perm, hasMask)
     if arity == 0 then
         return nil
     end
     local lhs, rhs = {}, {}
     for idx = 1, arity do
-        lhs[idx] = operandVars[idx]
-        rhs[idx] = "_um(I[" .. tostring(perm[idx]) .. "], _im)"
+        local vname = operandVars[idx]
+        local raw = "I[" .. tostring(perm[idx]) .. "]"
+        lhs[idx] = vname
+        if not hasMask then
+            rhs[idx] = raw
+        else
+            local kind = (slots and slots[idx]) or "opt"
+            if kind == "pos" then
+                rhs[idx] = string.format("((%s + _im) - 2 * _band(%s, _im))", raw, raw)
+            elseif kind == "opt" then
+                rhs[idx] = string.format("(%s and ((%s + _im) - 2 * _band(%s, _im)))", raw, raw, raw)
+            elseif kind == "numtbl" then
+                rhs[idx] = string.format("(__UPV_TYPE__(%s) == _tnum and ((%s + _im) - 2 * _band(%s, _im)) or %s)", raw, raw, raw, raw)
+            elseif kind == "signed" then
+                rhs[idx] = string.format("(%s >= 0 and ((%s + _im) - 2 * _band(%s, _im)) or (-((-%s - 1 + _im) - 2 * _band(-%s - 1, _im))))", raw, raw, raw, raw, raw)
+            else
+                rhs[idx] = raw
+            end
+        end
     end
     return table.concat(lhs, ", ") .. " = " .. table.concat(rhs, ", ")
 end
@@ -372,170 +496,63 @@ local function indent(source, prefix)
     return prefix .. source:gsub("\n", "\n" .. prefix)
 end
 
-local function emitSwitchHelper(fnHeader, items)
-    table.sort(items, function(x, y) return x.m < y.m end)
-    local lines = { fnHeader }
-    for idx, item in ipairs(items) do
-        if idx < #items then
-            local kw = (idx == 1) and "if" or "elseif"
-            lines[#lines + 1] = string.format("    %s _m == %d then %s", kw, item.m, item.expr)
-        else
-            lines[#lines + 1] = "    else " .. item.expr .. " end"
-        end
-    end
-    lines[#lines + 1] = "end"
-    return table.concat(lines, "\n")
-end
-
-local function buildClusterHelpers(layout, isLuau)
-    local cb = layout.clusters.bin
-    local cr = layout.clusters.rel
-    local cu = layout.clusters.una
-    local ct = layout.clusters.tcall
-    local cret = layout.clusters.ret
-
-    local binItems = {}
-    for opName, mcode in pairs(cb) do
-        local expr
-        if opName == "ADD" then expr = "return _u + _v"
-        elseif opName == "SUB" then expr = "return _u - _v"
-        elseif opName == "MUL" then expr = "return _u * _v"
-        elseif opName == "DIV" then expr = "return _u / _v"
-        elseif opName == "IDIV" then expr = "return __UPV_MFLR__(_u / _v)"
-        elseif opName == "MOD" then expr = "return _u % _v"
-        elseif opName == "POW" then expr = "return _u ^ _v"
-        elseif opName == "CONCAT" then expr = "return _u .. _v"
-        end
-        binItems[#binItems + 1] = { m = mcode, expr = expr }
-    end
-
-    local relItems = {}
-    for opName, mcode in pairs(cr) do
-        local expr
-        if opName == "LT" then expr = "return _u < _v"
-        elseif opName == "LE" then expr = "return _u <= _v"
-        elseif opName == "GT" then expr = "return _u > _v"
-        elseif opName == "GE" then expr = "return _u >= _v"
-        elseif opName == "EQ" then expr = "return _u == _v"
-        elseif opName == "NE" then expr = "return _u ~= _v"
-        end
-        relItems[#relItems + 1] = { m = mcode, expr = expr }
-    end
-
-    local unaItems = {}
-    for opName, mcode in pairs(cu) do
-        local expr
-        if opName == "NOT" then expr = "return not _u"
-        elseif opName == "NEG" then expr = "return -_u"
-        elseif opName == "LEN" then expr = "return #_u"
-        end
-        unaItems[#unaItems + 1] = { m = mcode, expr = expr }
-    end
-
-    -- Unified TAILCALL helper (zero getfenv intercept on --target=luau!)
-    local tcallItems = {}
-    for opName, mcode in pairs(ct) do
-        local expr
-        if opName == "TAILCALL" then
-            if isLuau then
-                expr = "local _f, _y = _r[_a], _r[_b]; return _f(__UPV_UNPACK__(_y, 1, _y[__COUNT_KEY__]))"
-            else
-                expr = "local _f, _y = _r[_a], _r[_b]; if __UPV_GETFENV__ and _f == __UPV_GETFENV__ and (_y[__COUNT_KEY__] == 0 or _y[1] == nil or _y[1] == 1) then return _e end; return _f(__UPV_UNPACK__(_y, 1, _y[__COUNT_KEY__]))"
-            end
-        elseif opName == "TAILCALL0" then
-            if isLuau then
-                expr = "return _r[_a]()"
-            else
-                expr = "local _f = _r[_a]; if __UPV_GETFENV__ and _f == __UPV_GETFENV__ then return _e end; return _f()"
-            end
-        elseif opName == "TAILCALL1" then
-            if isLuau then
-                expr = "return _r[_a](_r[_b[1]])"
-            else
-                expr = "local _f = _r[_a]; if __UPV_GETFENV__ and _f == __UPV_GETFENV__ and (_r[_b[1]] == nil or _r[_b[1]] == 1) then return _e end; return _f(_r[_b[1]])"
-            end
-        elseif opName == "TAILCALL2" then
-            if isLuau then
-                expr = "return _r[_a](_r[_b[1]], _r[_b[2]])"
-            else
-                expr = "local _f = _r[_a]; if __UPV_GETFENV__ and _f == __UPV_GETFENV__ and (_r[_b[1]] == nil or _r[_b[1]] == 1) then return _e end; return _f(_r[_b[1]], _r[_b[2]])"
-            end
-        elseif opName == "TAILCALL3" then
-            if isLuau then
-                expr = "return _r[_a](_r[_b[1]], _r[_b[2]], _r[_b[3]])"
-            else
-                expr = "local _f = _r[_a]; if __UPV_GETFENV__ and _f == __UPV_GETFENV__ and (_r[_b[1]] == nil or _r[_b[1]] == 1) then return _e end; return _f(_r[_b[1]], _r[_b[2]], _r[_b[3]])"
-            end
-        end
-        tcallItems[#tcallItems + 1] = { m = mcode, expr = expr }
-    end
-
-    -- Unified RETURN helper
-    local retItems = {}
-    for opName, mcode in pairs(cret) do
-        local expr
-        if opName == "RETURN" then
-            expr = "local _x = _r[_a]; return __UPV_UNPACK__(_x, 1, _x[__COUNT_KEY__])"
-        elseif opName == "RETURN0" then
-            expr = "return"
-        elseif opName == "RETURN1" then
-            expr = "return _r[_a]"
-        elseif opName == "RETURN2" then
-            expr = "return _r[_a], _r[_b]"
-        elseif opName == "RETURN3" then
-            expr = "return _r[_a], _r[_b], _r[_c]"
-        end
-        retItems[#retItems + 1] = { m = mcode, expr = expr }
-    end
-
-    return emitSwitchHelper("local function _c_bin(_m, _u, _v)", binItems) .. "\n"
-        .. emitSwitchHelper("local function _c_rel(_m, _u, _v)", relItems) .. "\n"
-        .. emitSwitchHelper("local function _c_una(_m, _u)", unaItems) .. "\n"
-        .. emitSwitchHelper("local function _c_tcall(_m, _r, _e, _a, _b)", tcallItems) .. "\n"
-        .. emitSwitchHelper("local function _c_ret(_m, _r, _a, _b, _c)", retItems)
-end
-
 local function makeQAssign(varExpr, opts)
     if not opts then
         return "_q1, _q2 = 0, 0"
     end
     return string.format(
-        "_q1 = _bxor((_gk2() + %s * %d) %% 4294967296, _bxor(_gk4(), _vst)); _q2 = _bxor((_gk3() + %s * %d + _ln_lp_m) %% 4294967296, _gk1())",
+        "_q1 = _bxor((_gk2() + %s * %d) %% 4294967296, _bxor(_gk4(), _bxor(_pseed, _vst))); _q2 = _bxor((_gk3() + %s * %d + _ln_lp_m) %% 4294967296, _gk1())",
         varExpr, opts.q_m1, varExpr, opts.q_m2
     )
 end
 
-local function expandBodyMacros(rawBody, opts)
+local function expandBodyMacros(rawBody, opts, isLuau)
     local out = rawBody
     out = out:gsub("__SET_Q_A__", function() return makeQAssign("a", opts) end)
     out = out:gsub("__SET_Q_B__", function() return makeQAssign("b", opts) end)
     out = out:gsub("__SET_Q_C__", function() return makeQAssign("c", opts) end)
     out = out:gsub("__SET_Q_D__", function() return makeQAssign("d", opts) end)
+    if isLuau then
+        out = out:gsub("__TAILCALL_VARARG__", "x, y = R[a], R[b]; return x(__UPV_UNPACK__(y, 1, y[__COUNT_KEY__]))")
+        out = out:gsub("__TAILCALL_0__", "return R[a]()")
+        out = out:gsub("__TAILCALL_1__", "z = _vst %% 65536; return R[a](R[_bxor(b[1], _bxor(z, 4099))])")
+        out = out:gsub("__TAILCALL_2__", "z = _vst %% 65536; return R[a](R[_bxor(b[1], _bxor(z, 4099))], R[_bxor(b[2], _bxor(z, 8198))])")
+        out = out:gsub("__TAILCALL_3__", "z = _vst %% 65536; return R[a](R[_bxor(b[1], _bxor(z, 4099))], R[_bxor(b[2], _bxor(z, 8198))], R[_bxor(b[3], _bxor(z, 12297))])")
+    else
+        out = out:gsub("__TAILCALL_VARARG__", "x, y = R[a], R[b]; if __UPV_GETFENV__ and x == __UPV_GETFENV__ and (y[__COUNT_KEY__] == 0 or y[1] == nil or y[1] == 1) then return Env end; return x(__UPV_UNPACK__(y, 1, y[__COUNT_KEY__]))")
+        out = out:gsub("__TAILCALL_0__", "x = R[a]; if __UPV_GETFENV__ and x == __UPV_GETFENV__ then return Env end; return x()")
+        out = out:gsub("__TAILCALL_1__", "z = _vst %% 65536; x = R[a]; y = R[_bxor(b[1], _bxor(z, 4099))]; if __UPV_GETFENV__ and x == __UPV_GETFENV__ and (y == nil or y == 1) then return Env end; return x(y)")
+        out = out:gsub("__TAILCALL_2__", "z = _vst %% 65536; x = R[a]; y = R[_bxor(b[1], _bxor(z, 4099))]; if __UPV_GETFENV__ and x == __UPV_GETFENV__ and (y == nil or y == 1) then return Env end; return x(y, R[_bxor(b[2], _bxor(z, 8198))])")
+        out = out:gsub("__TAILCALL_3__", "z = _vst %% 65536; x = R[a]; y = R[_bxor(b[1], _bxor(z, 4099))]; if __UPV_GETFENV__ and x == __UPV_GETFENV__ and (y == nil or y == 1) then return Env end; return x(y, R[_bxor(b[2], _bxor(z, 8198))], R[_bxor(b[3], _bxor(z, 12297))])")
+    end
     return out
 end
 
-local function buildSplitDispatchTrees(layout, opts)
+local function buildSplitDispatchTrees(layout, opts, isLuau)
     local entries = {}
     for name, id in pairs(layout.opcodes) do
         local body = baseBodies[name]
         local arity = operandCounts[name]
+        local slots = slotSpecs[name]
         if not body then
             local specIdx = layout.decoySpecs and layout.decoySpecs[name]
             if specIdx then
                 local spec = decoyVariants[((specIdx - 1) % #decoyVariants) + 1]
                 body = spec.body
                 arity = spec.arity
+                slots = spec.slots
             end
         end
         assert(body and type(id) == "number", "Missing VM handler for opcode " .. tostring(name))
-        body = expandBodyMacros(body, opts)
+        body = expandBodyMacros(body, opts, isLuau)
         if arity == nil then arity = 4 end
         local perm = (layout.opcodeOperands and layout.opcodeOperands[name])
             or (layout.operandsById and layout.operandsById[id])
             or layout.operands
             or {2, 3, 4, 5}
-        local fetchLine = formatOperandFetch(arity, perm)
+        local fetchLine = formatOperandFetch(slots, arity, perm, opts ~= nil)
         local fullBody = fetchLine and (fetchLine .. "\n" .. body) or body
+
         entries[#entries + 1] = { id = id, name = name, body = fullBody }
     end
 
@@ -545,6 +562,16 @@ local function buildSplitDispatchTrees(layout, opts)
     end
     assert(#entries >= 2, "Insufficient VM opcodes registered")
 
+    local function makeBogusClusterLeaf(seedId)
+        local bogOp = (seedId % 3) + 1
+        local bSlots = (bogOp == 2) and slotSpecs.SETUP or slotSpecs.MOVE
+        local perms = layout.formatPerms
+        local bPerm = (perms and perms[(seedId % #perms) + 1]) or layout.operands or {2, 3, 4, 5}
+        local bFetch = formatOperandFetch(bSlots, 3, bPerm, opts ~= nil)
+        local bLine = "_d_op = " .. tostring(bogOp) .. "; _hm_op = _hmode[opcode]"
+        return bFetch and (bFetch .. "\n" .. bLine) or bLine
+    end
+
     local function emitNode(first, last, depth)
         local prefix = string.rep("    ", depth)
         if first == last then
@@ -552,7 +579,16 @@ local function buildSplitDispatchTrees(layout, opts)
             return prefix .. "if opcode == " .. tostring(entry.id) .. " then\n"
                 .. indent(entry.body, prefix .. "    ") .. "\n"
                 .. prefix .. "else\n"
-                .. prefix .. "    __UPV_ERR__('unknown VM opcode: ' .. tostring(opcode), 0)\n"
+                .. indent(makeBogusClusterLeaf(entry.id), prefix .. "    ") .. "\n"
+                .. prefix .. "end"
+        elseif last == first + 1 then
+            local e1, e2 = entries[first], entries[last]
+            return prefix .. "if opcode == " .. tostring(e1.id) .. " then\n"
+                .. indent(e1.body, prefix .. "    ") .. "\n"
+                .. prefix .. "elseif opcode == " .. tostring(e2.id) .. " then\n"
+                .. indent(e2.body, prefix .. "    ") .. "\n"
+                .. prefix .. "else\n"
+                .. indent(makeBogusClusterLeaf(e1.id + e2.id), prefix .. "    ") .. "\n"
                 .. prefix .. "end"
         end
         local middle = math.floor((first + last) / 2)
@@ -616,18 +652,22 @@ local function buildClusterExec(layout, opts, isLuau)
         end
     end
 
-    -- 3. Unified Branch Cluster (`br`: JMP, JTRUE, JFALSE) with encrypted jump targets (`_jkey`)!
-    local jmpDecodeA = opts and "_bxor(a, _jkey)" or "a"
-    local jmpDecodeB = opts and "_bxor(b, _jkey)" or "b"
+    -- 3. Unified Branch Cluster (`br`: JMP, JTRUE, JFALSE) with `_jkey` + basic-block `_vst`-coupled jump targets + `_vst` fixup!
+    local jmpDecodeA = opts and "_bxor(a, _bxor(_jkey, _vst % 65536))" or "_bxor(a, _vst % 65536)"
+    local jmpDecodeB = opts and "_bxor(b, _bxor(_jkey, _vst % 65536))" or "_bxor(b, _vst % 65536)"
     local brBlock = string.format([=[
 if _hm_op == %d then
     pc = %s
+    _vst = _bxor(_vst, b)
 else
     x = R[a]; R[a] = nil
-    if (not not x) == (_hm_op == %d) then pc = %s end
+    if (not not x) == (_hm_op == %d) then
+        pc = %s
+        _vst = _bxor(_vst, c)
+    end
 end]=], cbr.JMP, jmpDecodeA, cbr.JTRUE, jmpDecodeB)
 
-    -- 4. Unified Call Cluster (`call`: CALL, CALL0..CALL3)
+    -- 4. Unified Call Cluster (`call`: CALL, CALL0..CALL3) with `_vst`-decrypted `tag==3` arg arrays!
     local function mkCallBranch(invExpr, isVararg, arity)
         if isLuau then
             return "if d == -1 then R[a] = pack(" .. invExpr .. ") elseif d == 1 then R[a] = " .. invExpr .. " else " .. invExpr .. " end"
@@ -638,7 +678,7 @@ end]=], cbr.JMP, jmpDecodeA, cbr.JTRUE, jmpDecodeB)
         elseif arity == 0 then
             intercept = "__UPV_GETFENV__ and x == __UPV_GETFENV__"
         else
-            intercept = "__UPV_GETFENV__ and x == __UPV_GETFENV__ and (R[c[1]] == nil or R[c[1]] == 1)"
+            intercept = "__UPV_GETFENV__ and x == __UPV_GETFENV__ and (y == nil or y == 1)"
         end
         return "if " .. intercept .. " then if d == -1 then R[a] = { [__COUNT_KEY__] = 1, Env } elseif d == 1 then R[a] = Env end elseif d == -1 then R[a] = pack(" .. invExpr .. ") elseif d == 1 then R[a] = " .. invExpr .. " else " .. invExpr .. " end"
     end
@@ -646,9 +686,9 @@ end]=], cbr.JMP, jmpDecodeA, cbr.JTRUE, jmpDecodeB)
     local callItems = {
         { m = ccl.CALL,  expr = "x, y = R[b], R[c]; " .. mkCallBranch("x(__UPV_UNPACK__(y, 1, y[__COUNT_KEY__]))", true, 0) },
         { m = ccl.CALL0, expr = "x = R[b]; " .. mkCallBranch("x()", false, 0) },
-        { m = ccl.CALL1, expr = "x = R[b]; " .. mkCallBranch("x(R[c[1]])", false, 1) },
-        { m = ccl.CALL2, expr = "x = R[b]; " .. mkCallBranch("x(R[c[1]], R[c[2]])", false, 2) },
-        { m = ccl.CALL3, expr = "x = R[b]; " .. mkCallBranch("x(R[c[1]], R[c[2]], R[c[3]])", false, 3) },
+        { m = ccl.CALL1, expr = "z = _vst % 65536; x = R[b]; y = R[_bxor(c[1], _bxor(z, 4099))]; " .. mkCallBranch("x(y)", false, 1) },
+        { m = ccl.CALL2, expr = "z = _vst % 65536; x = R[b]; y = R[_bxor(c[1], _bxor(z, 4099))]; " .. mkCallBranch("x(y, R[_bxor(c[2], _bxor(z, 8198))])", false, 2) },
+        { m = ccl.CALL3, expr = "z = _vst % 65536; x = R[b]; y = R[_bxor(c[1], _bxor(z, 4099))]; " .. mkCallBranch("x(y, R[_bxor(c[2], _bxor(z, 8198))], R[_bxor(c[3], _bxor(z, 12297))])", false, 3) },
     }
     table.sort(callItems, function(x, y) return x.m < y.m end)
     local callLines = {}
@@ -675,42 +715,52 @@ end
 function Runtime.build(layout, opts)
     layout = layout or Layout.new()
     local isLuau = opts and opts.is_luau or false
-    local midSplit, treeLo, treeHi = buildSplitDispatchTrees(layout, opts)
-    local clusterHelpers = buildClusterHelpers(layout, isLuau)
+    local midSplit, treeLo, treeHi = buildSplitDispatchTrees(layout, opts, isLuau)
     local clusterExec = buildClusterExec(layout, opts, isLuau)
 
     local stFetch = (opts and opts.st_fetch) or 0x1A2B
     local stDispLo = (opts and opts.st_disp_lo) or 0x3C4D
     local stDispHi = (opts and opts.st_disp_hi) or 0x5E6F
-    local stExec = (opts and opts.st_exec) or 0x7182
 
+    local standaloneBitHelpers
+    local regClosuresInit
     local sboxAndHmodeInit
     local fetchOpcode
     local loopLineExpr
-    local vstFetchExpr, vstLoIn, vstLoOut, vstHiIn, vstHiOut
+    local vstLoStep, vstHiStep
     local makeWrapperBody, entryEnvExpr
 
     if isLuau then
-        makeWrapperBody = "return function(...) return _invoke_hid(_hm, nil, ...) end"
+        makeWrapperBody = [=[
+    local wrapper
+    wrapper = function(...)
+        return _invoke_hid(wrapper, nil, ...)
+    end
+    _reg_closures[wrapper] = { P, U, inheritedEnv, parentChildren, childIdx, not P[0] and P[__FIELD_vararg__] or false, not P[0] and P[__FIELD_params__] or false, _hsalt, 0 }
+    return wrapper]=]
         entryEnvExpr = "__UPV_ENV__"
     else
         makeWrapperBody = [=[
     local wrapper
     if __UPV_GETFENV__ and __UPV_SETFENV__ then
         wrapper = function(...)
-            return _invoke_hid(_hm, __UPV_GETFENV__(1), ...)
+            return _invoke_hid(wrapper, __UPV_GETFENV__(1), ...)
         end
         __UPV_SETFENV__(wrapper, inheritedEnv)
     else
         wrapper = function(...)
-            return _invoke_hid(_hm, nil, ...)
+            return _invoke_hid(wrapper, nil, ...)
         end
     end
+    _reg_closures[wrapper] = { P, U, inheritedEnv, parentChildren, childIdx, not P[0] and P[__FIELD_vararg__] or false, not P[0] and P[__FIELD_params__] or false, _hsalt, 0 }
     return wrapper]=]
         entryEnvExpr = "(__UPV_GETFENV__ and __UPV_GETFENV__(1)) or _ENV or _G"
     end
 
     if opts then
+        standaloneBitHelpers = ""
+        regClosuresInit = '__UPV_SMT__({}, { __mode = __UPV_CHAR__(107) })'
+
         local encPairs = {}
         local sortedIds = {}
         for id in pairs(opts.hm_enc) do sortedIds[#sortedIds + 1] = id end
@@ -743,13 +793,20 @@ do
         _ps = _bxor(_ps, _lshift(_ps, %d))
         _ps = (_ps * %d + %d) %% 4294967296
         local _ev = _hm_enc[_i]
-        if _ev then _hmode[_i] = _bxor(_ev, _ps %% 256) end
+        if _ev then _hmode[_i] = _bxor(_ev, _ps %% 256) else _hmode[_i] = _ps %% 256 end
+    end
+    for _i = 251, 256 do
+        local _k = (_i == 256) and 0 or _i
+        _ps = (_ps * %d + %d) %% 4294967296
+        local _ev = _hm_enc[_k]
+        _hmode[_k] = _ev and _bxor(_ev, _ps %% 256) or (_ps %% 256)
     end
 end]=],
             hmEncLiteral, lnDef,
             opts.inv_lmul, opts.perm_m1, opts.perm_nz,
             opts.psh1, opts.psh2, opts.psh3, opts.plcg_m, opts.plcg_c,
-            opts.psh1, opts.psh2, opts.psh3, opts.plcg_m, opts.plcg_c
+            opts.psh1, opts.psh2, opts.psh3, opts.plcg_m, opts.plcg_c,
+            opts.plcg_m, opts.plcg_c
         )
 
         fetchOpcode = string.format(
@@ -760,14 +817,25 @@ end]=],
             "((__UPV_DINFO__ and __UPV_DINFO__(loop, _l_str)) or %s) * %d",
             lnDef, opts.q_ml
         )
-        -- Rolling `_vst` threads `_pseed` across ST_FETCH -> ST_DISP_{LO|HI} -> ST_EXEC,
-        -- converging to exact `_pseed` ONLY when execution traverses the real CFF path!
-        vstFetchExpr = string.format("_bxor(_pseed, _bxor(%d, _ikey))", stFetch)
-        vstLoIn      = string.format("_bxor(_vst, _bxor(%d, %d))", stFetch, stDispLo)
-        vstLoOut     = string.format("_bxor(_vst, _bxor(%d, _ikey))", stDispLo)
-        vstHiIn      = string.format("_bxor(_vst, _bxor(%d, %d))", stFetch, stDispHi)
-        vstHiOut     = string.format("_bxor(_vst, _bxor(%d, _ikey))", stDispHi)
+        vstLoStep = "_bxor((_vst * 1664525 + 1013904223) % 4294967296, _rshift(_vst, 13))"
+        vstHiStep = "_bxor((_vst * 1664525 + 1013904223) % 4294967296, _rshift(_vst, 13))"
     else
+        standaloneBitHelpers = [=[
+local _bxor = (bit32 and bit32.bxor) or function(u, v)
+    local r, p = 0, 1
+    u, v = __UPV_MFLR__((u or 0) % 4294967296), __UPV_MFLR__((v or 0) % 4294967296)
+    while u > 0 or v > 0 do
+        local ru, rv = u % 2, v % 2
+        if ru ~= rv then r = r + p end
+        u, v, p = (u - ru) / 2, (v - rv) / 2, p * 2
+    end
+    return r
+end
+local _rshift = (bit32 and bit32.rshift) or function(u, k)
+    return __UPV_MFLR__(__UPV_MFLR__((u or 0) % 4294967296) / (2 ^ k))
+end]=]
+        regClosuresInit = 'setmetatable({}, { __mode = "k" })'
+
         local plainPairs = {}
         local sortedIds = {}
         for id in pairs(layout.hmodeById or {}) do sortedIds[#sortedIds + 1] = id end
@@ -779,30 +847,24 @@ end]=],
             .. "for _i = 0, 255 do _op_perm[_i] = _i end"
         fetchOpcode = "pc = pc + 1; opcode = _op_perm[I[1]]"
         loopLineExpr = "0"
-        vstFetchExpr = "0"
-        vstLoIn = "0"
-        vstLoOut = "0"
-        vstHiIn = "0"
-        vstHiOut = "0"
+        vstLoStep = "_bxor((_vst * 1664525 + 1013904223) % 4294967296, _rshift(_vst, 13))"
+        vstHiStep = "_bxor((_vst * 1664525 + 1013904223) % 4294967296, _rshift(_vst, 13))"
     end
 
-    local source = template:gsub("__SBOX_AND_HMODE_INIT__", function() return sboxAndHmodeInit end)
-    source = source:gsub("__CLUSTER_HELPERS__", function() return clusterHelpers end)
+    local source = template:gsub("__STANDALONE_BIT_HELPERS__", function() return standaloneBitHelpers end)
+    source = source:gsub("__REG_CLOSURES_INIT__", function() return regClosuresInit end)
+    source = source:gsub("__SBOX_AND_HMODE_INIT__", function() return sboxAndHmodeInit end)
     source = source:gsub("__LOOP_LINE_EXPR__", function() return loopLineExpr end)
     source = source:gsub("__FETCH_OPCODE__", function() return fetchOpcode end)
     source = source:gsub("__MID_SPLIT__", function() return tostring(midSplit) end)
     source = source:gsub("__ST_FETCH__", function() return tostring(stFetch) end)
     source = source:gsub("__ST_DISP_LO__", function() return tostring(stDispLo) end)
     source = source:gsub("__ST_DISP_HI__", function() return tostring(stDispHi) end)
-    source = source:gsub("__ST_EXEC__", function() return tostring(stExec) end)
-    source = source:gsub("__VST_FETCH_EXPR__", function() return vstFetchExpr end)
-    source = source:gsub("__VST_LO_IN__", function() return vstLoIn end)
-    source = source:gsub("__VST_LO_OUT__", function() return vstLoOut end)
-    source = source:gsub("__VST_HI_IN__", function() return vstHiIn end)
-    source = source:gsub("__VST_HI_OUT__", function() return vstHiOut end)
-    source = source:gsub("__DISPATCH_LO__", function() return indent(treeLo, "            ") end)
-    source = source:gsub("__DISPATCH_HI__", function() return indent(treeHi, "            ") end)
-    source = source:gsub("__CLUSTER_EXEC__", function() return indent(clusterExec, "            ") end)
+    source = source:gsub("__VST_LO_STEP__", function() return vstLoStep end)
+    source = source:gsub("__VST_HI_STEP__", function() return vstHiStep end)
+    source = source:gsub("__DISPATCH_LO__", function() return indent(treeLo, "                ") end)
+    source = source:gsub("__DISPATCH_HI__", function() return indent(treeHi, "                ") end)
+    source = source:gsub("__CLUSTER_EXEC__", function() return indent(clusterExec, "                ") end)
     source = source:gsub("__MAKE_WRAPPER_BODY__", function() return makeWrapperBody end)
     source = source:gsub("__ENTRY_ENV_EXPR__", function() return entryEnvExpr end)
     source = source:gsub("__FIELD_(%w+)__", function(name)

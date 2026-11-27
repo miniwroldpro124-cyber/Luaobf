@@ -17,7 +17,13 @@ local unary = {
 	[Kind.LenExpression] = "LEN",
 }
 
+Compiler_binaryMap = binary
+Compiler_unaryMap = unary
+
 local function install(Compiler)
+	Compiler.binaryOps = binary
+	Compiler.unaryOps = unary
+
 	local function load(self, value)
 		return self:load(value)
 	end
@@ -89,19 +95,29 @@ local function install(Compiler)
 			local reg = self:alloc(); self:emit("TAKE", reg, tuple, 1)
 			self:free(tuple); return reg
 		elseif kind == Kind.IndexExpression then
-			local base = self:expression(node.base, 1)[1]
-			local key = self:expression(node.index, 1)[1]
+			local bBorrow = self:tryBorrowLocal(node.base)
+			local base = bBorrow or self:expression(node.base, 1)[1]
+			local kBorrow = self:tryBorrowLocal(node.index)
+			local key = kBorrow or self:expression(node.index, 1)[1]
 			local result = self:alloc(); self:emit("GETTABLE", result, base, key)
-			self:free(key); self:free(base); return result
+			if not kBorrow then self:free(key) end
+			if not bBorrow then self:free(base) end
+			return result
 		elseif binary[kind] then
-			local left = self:expression(node.lhs, 1)[1]
-			local right = self:expression(node.rhs, 1)[1]
+			local lBorrow = self:tryBorrowLocal(node.lhs)
+			local left = lBorrow or self:expression(node.lhs, 1)[1]
+			local rBorrow = self:tryBorrowLocal(node.rhs)
+			local right = rBorrow or self:expression(node.rhs, 1)[1]
 			local result = self:alloc(); self:emit(binary[kind], result, left, right)
-			self:free(right); self:free(left); return result
+			if not rBorrow then self:free(right) end
+			if not lBorrow then self:free(left) end
+			return result
 		elseif unary[kind] then
-			local source = self:expression(node.rhs, 1)[1]
+			local sBorrow = self:tryBorrowLocal(node.rhs)
+			local source = sBorrow or self:expression(node.rhs, 1)[1]
 			local result = self:alloc(); self:emit(unary[kind], result, source)
-			self:free(source); return result
+			if not sBorrow then self:free(source) end
+			return result
 		elseif kind == Kind.AndExpression or kind == Kind.OrExpression then
 			local left = self:expression(node.lhs, 1)[1]
 			local result = self:alloc(); self:emit("MOVE", result, left)

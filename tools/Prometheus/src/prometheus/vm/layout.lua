@@ -1,6 +1,6 @@
--- v8.0 Per-build opcode permutation, per-opcode operand permutations,
--- 9 unified structural _hmode clusters (46/57 base opcodes), polymorphic
--- prototype field layouts (9..10 slots incl. pseed + dummy fields), and decoys.
+-- v9.0 Per-build opcode permutation, per-opcode operand permutations,
+-- 9 unified structural _hmode clusters (46/57 base opcodes), 10 jump-safe
+-- super-instructions, polymorphic prototype field layouts (9..11 slots), and decoys.
 -- Compiler IR stays semantic.
 local opcodes = require('prometheus.vm.opcodes')
 local shuffle = require('prometheus.util').shuffle
@@ -24,6 +24,9 @@ local superNames = {
     'MOVE_CLEAR',
     'GETUP_LOAD',
     'GLOBAL_MOVE',
+    'MOVE_ADD',
+    'LOAD_ADD',
+    'LOAD_SUB',
 }
 
 -- 9 unified structural & operator clusters (46 base opcodes with AST-identical leaves)
@@ -159,16 +162,16 @@ function Layout.new(seed)
         end
     end
 
-    -- Assign per-build shuffled sub-mode codes for each of the 9 unified clusters.
+    -- Assign per-build non-sequential shuffled byte sub-mode codes (11..249) for each of the 9 unified clusters.
+    local byteModePool = {}
+    for b = 11, 249 do byteModePool[#byteModePool + 1] = b end
     local clusterOrder = {'bin', 'rel', 'una', 'rd', 'wr', 'br', 'call', 'tcall', 'ret'}
     for _, cname in ipairs(clusterOrder) do
         local ops = clusterDefs[cname]
-        local subPool = {}
-        for m = 1, #ops do subPool[m] = m end
-        shuffle(subPool)
+        shuffle(byteModePool)
         local cmap = {}
         for idx, opName in ipairs(ops) do
-            local mcode = subPool[idx]
+            local mcode = byteModePool[idx]
             cmap[opName] = mcode
             local opId = layout.opcodes[opName]
             if opId then
@@ -178,9 +181,11 @@ function Layout.new(seed)
         layout.clusters[cname] = cmap
     end
 
-    -- Give decoy opcodes realistic sub-mode entries in 1..8.
-    for _, dId in pairs(layout.decoys) do
-        layout.hmodeById[dId] = math.random(1, 8)
+    -- Populate ALL remaining 0..255 slots in hmodeById so `_hm_enc` is 100% dense (zero active-opcode table leak).
+    for slotId = 0, 255 do
+        if layout.hmodeById[slotId] == nil then
+            layout.hmodeById[slotId] = math.random(11, 249)
+        end
     end
 
     -- Polymorphic prototype table shape (8 real fields + 1..3 randomized dummy fields = 9..11 slots).

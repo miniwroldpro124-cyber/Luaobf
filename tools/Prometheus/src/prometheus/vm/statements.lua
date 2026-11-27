@@ -120,16 +120,13 @@ return function(Compiler)
 		self:initVariable(node.scope, node.id, control[1])
 		self:block(node.body, true)
 		local advance = self:position()
-		local nextValue = self:alloc()
-		self:emit("ADD", nextValue, control[1], control[3])
-		self:emit("MOVE", control[1], nextValue)
-		self:emit("CLEAR", nextValue)
+		self:emit("ADD", control[1], control[1], control[3])
 		self:emit("JMP", check)
 		local endPos = self:position()
 		self:patch(exit, 2, endPos)
 		finishLoop(self, record, endPos, advance)
 		self:free(ok)
-		self:free(nextValue)
+		self:emit("CLEAR", self:localRegister(node.scope, node.id))
 		release(self, control)
 	end
 
@@ -166,11 +163,15 @@ return function(Compiler)
 	end
 
 	local function assignmentTarget(self, target)
-		if target.kind == K.AssignmentVariable or target.kind == K.AssignmentGlobalVariable then return {scope = target.scope, id = target.id} end
+		if target.kind == K.AssignmentVariable or target.kind == K.AssignmentGlobalVariable then
+			return {scope = target.scope, id = target.id}
+		end
 		if target.kind == K.AssignmentIndexing then
-			local base = self:expression(target.base, 1)[1]
-			local key = self:expression(target.index, 1)[1]
-			return {base = base, key = key}
+			local bBorrow = self:tryBorrowLocal(target.base)
+			local base = bBorrow or self:expression(target.base, 1)[1]
+			local kBorrow = self:tryBorrowLocal(target.index)
+			local key = kBorrow or self:expression(target.index, 1)[1]
+			return {base = base, key = key, baseBorrowed = not not bBorrow, keyBorrowed = not not kBorrow}
 		end
 		error("invalid assignment target: " .. tostring(target.kind))
 	end
@@ -180,7 +181,63 @@ return function(Compiler)
 		else emitWriteIndex(self, target.base, target.key, value) end
 	end
 
+	local function freeTargetTemps(self, target)
+		if target.base then
+			if not target.keyBorrowed then self:free(target.key) end
+			if not target.baseBorrowed then self:free(target.base) end
+		end
+	end
+
 	local function compileAssignment(self, node)
+		if #node.lhs == 1 and node.rhs and #node.rhs == 1 then
+			local lhs = node.lhs[1]
+			local rhs = node.rhs[1]
+			if lhs.kind == K.AssignmentVariable and lhs.scope and not lhs.scope.isGlobal
+				and self.analysis.owners[lhs.scope] == self.owner
+				and not self:isCaptured(lhs.scope, lhs.id) then
+				local dstReg = self:localRegister(lhs.scope, lhs.id)
+				local binOp = self.binaryOps and self.binaryOps[rhs.kind]
+				local unaOp = self.unaryOps and self.unaryOps[rhs.kind]
+				local rBorrow = self:tryBorrowLocal(rhs)
+				if rBorrow then
+					if rBorrow ~= dstReg then self:emit("MOVE", dstReg, rBorrow) end
+					return
+				elseif binOp then
+					local lBorrow = self:tryBorrowLocal(rhs.lhs)
+					local left = lBorrow or self:expression(rhs.lhs, 1)[1]
+					local rbBorrow = self:tryBorrowLocal(rhs.rhs)
+					local right = rbBorrow or self:expression(rhs.rhs, 1)[1]
+					self:emit(binOp, dstReg, left, right)
+					if not rbBorrow then self:free(right) end
+					if not lBorrow then self:free(left) end
+					return
+				elseif unaOp then
+					local sBorrow = self:tryBorrowLocal(rhs.rhs)
+					local src = sBorrow or self:expression(rhs.rhs, 1)[1]
+					self:emit(unaOp, dstReg, src)
+					if not sBorrow then self:free(src) end
+					return
+				elseif rhs.kind == K.IndexExpression then
+					local bBorrow = self:tryBorrowLocal(rhs.base)
+					local base = bBorrow or self:expression(rhs.base, 1)[1]
+					local kBorrow = self:tryBorrowLocal(rhs.index)
+					local key = kBorrow or self:expression(rhs.index, 1)[1]
+					self:emit("GETTABLE", dstReg, base, key)
+					if not kBorrow then self:free(key) end
+					if not bBorrow then self:free(base) end
+					return
+				end
+			elseif lhs.kind == K.AssignmentIndexing then
+				local target = assignmentTarget(self, lhs)
+				local vBorrow = self:tryBorrowLocal(rhs)
+				local val = vBorrow or self:expression(rhs, 1)[1]
+				emitWriteIndex(self, target.base, target.key, val)
+				if not vBorrow then self:free(val) end
+				freeTargetTemps(self, target)
+				return
+			end
+		end
+
 		local targets = {}
 		for i, target in ipairs(node.lhs) do targets[i] = assignmentTarget(self, target) end
 		local values = emitList(self, node.rhs, #targets)
@@ -188,7 +245,7 @@ return function(Compiler)
 		for i = #targets, 1, -1 do storeTarget(self, targets[i], values[i]) end
 		release(self, values)
 		for _, target in ipairs(targets) do
-			if target.base then self:free(target.base); self:free(target.key) end
+			freeTargetTemps(self, target)
 		end
 	end
 
@@ -201,6 +258,16 @@ return function(Compiler)
 	}
 
 	local function compileCompound(self, node)
+		if node.lhs.kind == K.AssignmentVariable and node.lhs.scope and not node.lhs.scope.isGlobal
+			and self.analysis.owners[node.lhs.scope] == self.owner
+			and not self:isCaptured(node.lhs.scope, node.lhs.id) then
+			local dstReg = self:localRegister(node.lhs.scope, node.lhs.id)
+			local rBorrow = self:tryBorrowLocal(node.rhs)
+			local rhs = rBorrow or self:expression(node.rhs, 1)[1]
+			self:emit(compoundOp[node.kind], dstReg, dstReg, rhs)
+			if not rBorrow then self:free(rhs) end
+			return
+		end
 		local target = assignmentTarget(self, node.lhs)
 		local old = self:alloc()
 		if target.scope then
@@ -210,12 +277,14 @@ return function(Compiler)
 		else
 			self:emit("GETTABLE", old, target.base, target.key)
 		end
-		local rhs = self:expression(node.rhs, 1)[1]
+		local rBorrow = self:tryBorrowLocal(node.rhs)
+		local rhs = rBorrow or self:expression(node.rhs, 1)[1]
 		local result = self:alloc()
 		self:emit(compoundOp[node.kind], result, old, rhs)
 		storeTarget(self, target, result)
-		release(self, {old, rhs, result})
-		if target.base then self:free(target.base); self:free(target.key) end
+		if not rBorrow then self:free(rhs) end
+		release(self, {old, result})
+		freeTargetTemps(self, target)
 	end
 
 	local function compileLocal(self, node)

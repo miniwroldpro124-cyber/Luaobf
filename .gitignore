@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+*.obf.lua
+test-results/
+dist/
+.env
+node_modules/

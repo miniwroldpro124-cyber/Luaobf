@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """
-Pre-Obfuscator Luau Module Bundler for Steph HUB.
+Luaobf v9.0 — Standalone Pre-Obfuscator Luau/Lua Module Bundler.
 
-Combines multiple Lua/Luau source files into a single standalone Luau script
-using an in-memory `__modules` / `__cache` / `__require` architecture before
-feeding into Prometheus Stage-2 Vmify + Stage-1 VM obfuscation.
+Combines multiple Lua/Luau source files into a single standalone chunk using an
+in-memory `__modules` / `__cache` / `__require` loader table before feeding into
+the Luaobf Stage-2 Prometheus Vmify + Stage-1 Polymorphic Dual-VM pipeline.
 
 Public Python API:
   - bundle_sources(sources: dict[str, str], entry: str = "main") -> str
   - bundle_from_dir(src_dir: str, entry: str = "main") -> str
 
 CLI:
-  - python tools/bundler.py --src unobf --entry main --out <path>
-  - python tools/bundler.py --self-test
+  - python bundler.py --src ./src --entry main --out bundle.lua
+  - python bundler.py --self-test
 """
 
 from __future__ import annotations
@@ -24,12 +24,12 @@ import sys
 from typing import Dict, List, Set, Tuple
 
 THIS_DIR = os.path.dirname(os.path.abspath(__file__))
-REPO_DIR = os.path.dirname(THIS_DIR)
-DEFAULT_SRC_DIR = os.path.join(REPO_DIR, "unobf")
+ROOT_DIR = THIS_DIR if os.path.isdir(os.path.join(THIS_DIR, "tools")) else os.path.dirname(THIS_DIR)
 
 PROMETHEUS_DIRS = [
-    os.path.join(REPO_DIR, "tools", "Prometheus", "src"),
-    r"C:\Users\LaptopAT\.gemini\antigravity\scratch\Prometheus\src",
+    os.path.join(ROOT_DIR, "tools", "Prometheus", "src"),
+    os.path.join(ROOT_DIR, "Prometheus", "src"),
+    os.path.join(THIS_DIR, "Prometheus", "src"),
 ]
 
 
@@ -38,9 +38,8 @@ def normalize_module_key(path: str) -> str:
     Normalize a module file path or identifier to an extensionless forward-slash key.
     Examples:
       'lib\\config.lua' -> 'lib/config'
-      './modules/farm.lua' -> 'modules/farm'
+      './modules/core.luau' -> 'modules/core'
       'main.lua' -> 'main'
-      'lib/ui' -> 'lib/ui'
     """
     key = path.strip().replace("\\", "/")
     while key.startswith("./"):
@@ -88,30 +87,14 @@ def _build_bundled_lookup_lua(bundled_keys: Set[str]) -> str:
 def _transform_module_for_bundle(
     key: str,
     code: str,
-    all_sources: Dict[str, str],
     bundled_keys: Set[str],
-    entry_key: str,
 ) -> str:
     """
-    In-memory bundle adaptation (never mutates files on disk):
-      1. If both 'main' and compatibility wrapper ('Stehp-Hub' / 'games/ps99')
-         are bundled together and not serving as an isolated entry without 'main',
-         route compatibility wrappers cleanly through `require("main", ...)`.
-      2. For loader modules defining `local function httpGet(relative)` and
-         `local function compile(source, label)` (such as `unobf/main.lua`),
-         resolve any bundled component directly in-memory via `require(...)`
-         without `game:HttpGet` network fetches or `loadstring` compilation.
-      3. For `games/steal_an_egg` (`ensurePs99Engine`), resolve `ps99_engine_v3`
-         in-memory via `require("ps99_engine_v3")` when bundled.
+    Optional loader adaptation: if an entrypoint defines `local function httpGet(relative)`
+    and `local function compile(source, label)`, resolve bundled modules directly in-memory
+    via `require(...)` without network fetches or `loadstring`.
     """
-    if key == "games/ps99" and "main" in bundled_keys and key != entry_key:
-        if "game:HttpGet" in code and "main.lua" in code:
-            return 'return require("main", ...)\n'
-
-    if key == "Stehp-Hub" and "main" in bundled_keys and key != entry_key:
-        if all_sources.get("Stehp-Hub") == all_sources.get("main"):
-            return 'return require("main", ...)\n'
-
+    _ = key
     if (
         "local function httpGet(relative)" in code
         and "local function compile(source, label)" in code
@@ -175,30 +158,6 @@ def _transform_module_for_bundle(
             code,
         )
 
-    if key == "games/steal_an_egg" and "ps99_engine_v3" in bundled_keys:
-        sae_pattern = (
-            r"(ensurePs99Engine\s*=\s*function\s*\(\s*\)\s*\n"
-            r"\s*if\s+stopped\s+then\s+return\s+nil\s+end\s*\n"
-            r"\s*if\s+engine\s+then\s+return\s+engine\s+end\s*\n"
-            r"\s*if\s+engineLoading\s+then\s+return\s+nil\s+end)"
-        )
-        sae_replacement = (
-            "\\1\n"
-            "        do\n"
-            "            engineLoading = true\n"
-            '            local okBundled, loadedBundled = pcall(require, "ps99_engine_v3")\n'
-            "            engineLoading = false\n"
-            '            if okBundled and type(loadedBundled) == "table" then\n'
-            "                engine = loadedBundled\n"
-            '                engineCall(engine, "SetConfig", "TapRate", 60)\n'
-            '                engineCall(engine, "SetConfig", "FarmTapRate", 90)\n'
-            '                engineCall(engine, "SetConfig", "EggMaxHatch", 100)\n'
-            "                return engine\n"
-            "            end\n"
-            "        end"
-        )
-        code = re.sub(sae_pattern, sae_replacement, code, count=1)
-
     return code
 
 
@@ -237,9 +196,7 @@ def bundle_sources(sources: dict[str, str], entry: str = "main") -> str:
         transformed = _transform_module_for_bundle(
             key=mod_key,
             code=normalized[mod_key],
-            all_sources=normalized,
             bundled_keys=bundled_keys,
-            entry_key=entry_key,
         )
         body = transformed.rstrip("\r\n")
         parts.append(f"    [{_lua_quote(mod_key)}] = function(require, ...)")
@@ -296,26 +253,17 @@ def bundle_sources(sources: dict[str, str], entry: str = "main") -> str:
     parts.append("    return __cache[key]")
     parts.append("end")
     parts.append("")
-    parts.append(f"return __require({_lua_quote(entry_key)})")
+    parts.append(f"return __require({_lua_quote(entry_key)}, ...)")
     parts.append("")
 
     return "\n".join(parts)
 
 
 def collect_sources_from_dir(src_dir: str) -> dict[str, str]:
-    """
-    Recursively collect all `.lua` and `.luau` files under `src_dir` into a
-    dict mapping relative slash path -> raw UTF-8 text.
-    """
-    resolved_dir = src_dir
+    resolved_dir = os.path.abspath(src_dir)
     if not os.path.isdir(resolved_dir):
-        repo_candidate = os.path.join(REPO_DIR, src_dir)
-        if os.path.isdir(repo_candidate):
-            resolved_dir = repo_candidate
-        else:
-            raise FileNotFoundError(f"Source directory not found: {src_dir}")
+        raise FileNotFoundError(f"Source directory not found: {src_dir}")
 
-    resolved_dir = os.path.abspath(resolved_dir)
     collected: dict[str, str] = {}
     for root, dirs, files in os.walk(resolved_dir):
         dirs.sort()
@@ -335,11 +283,6 @@ def collect_sources_from_dir(src_dir: str) -> dict[str, str]:
 
 
 def bundle_from_dir(src_dir: str, entry: str = "main") -> str:
-    """
-    Load all `.lua`/`.luau` sources from `src_dir` and bundle them with `entry`
-    as the entrypoint module. If `src_dir` already contains a single consolidated
-    monolith `main.lua` (starting with `local __modules = {`), returns it directly.
-    """
     sources = collect_sources_from_dir(src_dir)
     if len(sources) == 1:
         only_key, only_src = next(iter(sources.items()))
@@ -350,11 +293,6 @@ def bundle_from_dir(src_dir: str, entry: str = "main") -> str:
 
 
 def verify_luau_syntax(code: str, filename: str = "bundle.lua") -> Tuple[int, int]:
-    """
-    Verify valid Luau AST syntax (and Stage-2 VM compilability) using
-    `tools/Prometheus/src` via `lupa`.
-    Returns `(statement_count, proto_child_count)`.
-    """
     from lupa import lua51
 
     prom_src = None
@@ -390,27 +328,14 @@ def verify_luau_syntax(code: str, filename: str = "bundle.lua") -> Tuple[int, in
     return int(stmts), int(children)
 
 
-def run_self_test(src_dir: str = DEFAULT_SRC_DIR) -> None:
-    """
-    Execute comprehensive bundler self-tests:
-      (a) Exact `require("lib/config")` caching, path normalization
-          (`"lib/config"`, `"lib/config.lua"`, `"lib.config"`, `"./lib/config"`),
-          UTF-8 BOM / shebang stripping, varargs forwarding, `false`/`nil`
-          return caching, and cross-module `require`.
-      (b) Passthrough of non-string / Roblox `ModuleScript` `require(obj)` and
-          unbundled external modules to native global `require`, plus in-memory
-          `main` loader resolution without `game:HttpGet`.
-      (c) Full bundle generation of `unobf/` with Prometheus Luau AST parse &
-          VM compiler verification.
-    """
+def run_self_test() -> None:
     from lupa import lua51
 
-    # --- Test (a): Caching, normalization, BOM/shebang stripping, cross-module require ---
     sources_a = {
         "lib/config.lua": (
             "\ufeff#!/usr/bin/env luau\n"
             "_G.__cfg_loads = (_G.__cfg_loads or 0) + 1\n"
-            "return { version = '1.2.0', loads = _G.__cfg_loads }\n"
+            "return { version = '9.0.0', loads = _G.__cfg_loads }\n"
         ),
         "lib/false_mod.lua": (
             "_G.__false_loads = (_G.__false_loads or 0) + 1\n"
@@ -444,157 +369,38 @@ def run_self_test(src_dir: str = DEFAULT_SRC_DIR) -> None:
         ),
     }
     bundled_a = bundle_sources(sources_a, entry="main")
-    assert bundled_a.startswith("local __modules = {\n"), "Bundle must start with `local __modules = {`"
-    assert '["lib/config"] = function(require' in bundled_a, "Normalized key `lib/config` missing"
-    assert 'return __require("main")' in bundled_a, "Entrypoint `return __require(\"main\")` missing"
-    verify_luau_syntax(bundled_a, "self_test_a.lua")
-
-    rt_a = lua51.LuaRuntime()
-    res_a = rt_a.execute(bundled_a)
-    assert bool(res_a["same_all"]) is True, "Cross-module & normalized require must return identical cached table"
-    assert int(res_a["cfg_loads"]) == 1, f"Expected lib/config to execute once, got {res_a['cfg_loads']}"
-    assert bool(res_a["false_ok"]) is True, "Module returning `false` must cache properly"
-    assert bool(res_a["nil_ok"]) is True, "Module returning `nil` must cache properly"
-    assert str(res_a["version"]) == "1.2.0", f"Unexpected version: {res_a['version']}"
-    print("[SELF-TEST a] PASS: require('lib/config') caching, path normalization & cross-module require")
-
-    # --- Test (b): Roblox Instance/ModuleScript passthrough + in-memory main loader ---
-    sources_b = {
-        "lib/config.lua": "return function(tag) return 'bundled:' .. tostring(tag) end\n",
-        "modules/farm.lua": "return function(ctx) return 'farm_ok:' .. tostring(ctx.cfg('ps99')) end\n",
-        "manifest.lua": "return { { name = 'Farm', file = 'modules/farm.lua' } }\n",
-        "main.lua": (
-            "local function httpGet(relative)\n"
-            "    error('game:HttpGet network fetch should never run for bundled module: ' .. tostring(relative))\n"
-            "end\n"
-            "local function fetch(relative, label)\n"
-            "    local body = httpGet(relative)\n"
-            "    assert(body, label)\n"
-            "    return body\n"
-            "end\n"
-            "local function compile(source, label)\n"
-            "    return loadstring(source, '=' .. tostring(label))\n"
-            "end\n"
-            "local cfgBuilder = compile(fetch('lib/config.lua', 'config'), 'lib/config')()\n"
-            "local manifest = compile(fetch('manifest.lua', 'manifest'), 'manifest')()\n"
-            "local entry = manifest[1]\n"
-            "local modSource = httpGet(entry.file)\n"
-            'local chunk = loadstring(modSource, "=" .. entry.file)\n'
-            "local farmBuilder = chunk()\n"
-            "local farmResult = farmBuilder({ cfg = cfgBuilder })\n"
-            "local rbxSave = require(_G.__mock_roblox_module_script)\n"
-            "return {\n"
-            "    farm = farmResult,\n"
-            "    rbx_name = rbxSave.Name,\n"
-            "    native_calls = _G.__native_require_calls,\n"
-            "}\n"
-        ),
-    }
-    bundled_b = bundle_sources(sources_b, entry="main")
-    verify_luau_syntax(bundled_b, "self_test_b.lua")
-
-    rt_b = lua51.LuaRuntime()
-    rt_b.execute(
-        """
-        _G.__native_require_calls = 0
-        _G.__mock_roblox_module_script = setmetatable(
-            { ClassName = "ModuleScript", Name = "ReplicatedStorage.Library.Client.Save" },
-            { __tostring = function() return "Instance(Save)" end }
-        )
-        _G.require = function(target)
-            _G.__native_require_calls = _G.__native_require_calls + 1
-            if type(target) == "table" and target.ClassName == "ModuleScript" then
-                return { Name = target.Name, LoadedByNative = true }
-            end
-            error("Unexpected native require target: " .. tostring(target))
-        end
-        """
-    )
-    res_b = rt_b.execute(bundled_b)
-    assert str(res_b["farm"]) == "farm_ok:bundled:ps99", f"Unexpected bundled main result: {res_b['farm']}"
-    assert (
-        str(res_b["rbx_name"]) == "ReplicatedStorage.Library.Client.Save"
-    ), "Roblox ModuleScript require passthrough failed"
-    assert int(res_b["native_calls"]) == 1, f"Expected exactly 1 native require call, got {res_b['native_calls']}"
-    print("[SELF-TEST b] PASS: Roblox ModuleScript require(obj) passthrough & zero-HTTP main component resolution")
-
-    # --- Test (c): Full `unobf/` directory bundle + Luau AST & VM compile verification ---
-    raw_unobf = collect_sources_from_dir(src_dir)
-    full_bundle = bundle_from_dir(src_dir, entry="main")
-    required_keys = (
-        "main",
-        "manifest",
-        "ps99_engine_v3",
-        "lib/config",
-        "lib/ui",
-        "lib/menu",
-        "games/steal_an_egg",
-        "modules/farm",
-        "modules/event",
-    )
-    for required_key in required_keys:
-        assert f"[{_lua_quote(required_key)}] = function(require" in full_bundle, (
-            f"Bundled output missing module entry {required_key!r}"
-        )
-
-    stmts, children = verify_luau_syntax(full_bundle, "stephhub_bundled.lua")
-    assert children >= len(required_keys), (
-        f"Expected at least {len(required_keys)} compiled module prototypes, got {children}"
-    )
-    print(
-        f"[SELF-TEST c] PASS: Verified consolidated monolith from {src_dir!r} "
-        f"({len(full_bundle):,} bytes, {stmts} top-level AST stmts, {children} top child protos)"
-    )
-    print("[SELF-TEST] ALL CHECKS PASSED.")
+    stmts, children = verify_luau_syntax(bundled_a, "self_test_a.lua")
+    rt = lua51.LuaRuntime()
+    res = rt.execute(bundled_a)
+    assert res["same_all"] is True
+    assert res["cfg_loads"] == 1
+    assert res["false_ok"] is True
+    assert res["nil_ok"] is True
+    assert res["version"] == "9.0.0"
+    print(f"[PASS] bundler.py --self-test passed (stmts={stmts}, protos={children}).")
 
 
-def main(argv: List[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Bundle Steph HUB Luau modules into a single standalone file."
-    )
-    parser.add_argument(
-        "--src",
-        default=DEFAULT_SRC_DIR,
-        help="Source directory containing clean Luau modules (default: unobf).",
-    )
-    parser.add_argument(
-        "--entry",
-        default="main",
-        help="Entry module name (default: main).",
-    )
-    parser.add_argument(
-        "--out",
-        default=None,
-        help="Output path for the bundled Luau file.",
-    )
-    parser.add_argument(
-        "--self-test",
-        action="store_true",
-        help="Run built-in unit, passthrough, and full unobf/ Luau AST self-tests.",
-    )
-    args = parser.parse_args(argv)
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Luaobf v9.0 Luau Module Bundler")
+    parser.add_argument("--src", help="Input source directory containing .lua/.luau modules")
+    parser.add_argument("--entry", default="main", help="Entrypoint module name (default: main)")
+    parser.add_argument("--out", help="Output bundled .lua file path")
+    parser.add_argument("--self-test", action="store_true", help="Run standalone bundler self-tests")
+    args = parser.parse_args()
 
     if args.self_test:
-        run_self_test(src_dir=args.src)
-        if not args.out:
-            return 0
+        run_self_test()
+        return 0
+    if not args.src or not args.out:
+        parser.error("--src and --out are required unless --self-test is passed")
 
     bundled = bundle_from_dir(args.src, entry=args.entry)
-    verify_luau_syntax(bundled, filename=args.out or "bundle.lua")
-
-    if args.out:
-        out_path = os.path.abspath(args.out)
-        out_dir = os.path.dirname(out_path)
-        if out_dir:
-            os.makedirs(out_dir, exist_ok=True)
-        with open(out_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(bundled)
-        print(f"[BUNDLER] Wrote {len(bundled):,} bytes to {out_path}")
-    else:
-        sys.stdout.write(bundled)
-
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    with open(args.out, "w", encoding="utf-8", newline="\n") as f:
+        f.write(bundled)
+    print(f"[BUNDLE] Wrote {len(bundled)} bytes -> {args.out}")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

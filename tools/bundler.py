@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Luaobf v9.0 — Standalone Pre-Obfuscator Luau/Lua Module Bundler.
+Luaobf v10.0 — Standalone Pre-Obfuscator Luau/Lua Module Bundler.
 
 Combines multiple Lua/Luau source files into a single standalone chunk using an
 in-memory `__modules` / `__cache` / `__require` loader table before feeding into
@@ -95,7 +95,15 @@ def _transform_module_for_bundle(
     via `require(...)` without network fetches or `loadstring`.
     """
     _ = key
-    if (
+    if "local __BUNDLED_SET =" in code:
+        lookup_literal = _build_bundled_lookup_lua(bundled_keys)
+        code = re.sub(
+            r"local __BUNDLED_SET = \{[^\n]*\}",
+            lambda _m: f"local __BUNDLED_SET = {lookup_literal}",
+            code,
+            count=1,
+        )
+    elif (
         "local function httpGet(relative)" in code
         and "local function compile(source, label)" in code
     ):
@@ -282,13 +290,49 @@ def collect_sources_from_dir(src_dir: str) -> dict[str, str]:
     return collected
 
 
+def unpack_consolidated_bundle(monolith_source: str) -> dict[str, str]:
+    cleaned = sanitize_lua_source(monolith_source)
+    if not cleaned.startswith("local __modules = {\n"):
+        return {}
+    header_re = re.compile(r'^    \["([^"]+)"\] = function\(require, \.\.\.\)\n', flags=re.M)
+    matches = list(header_re.finditer(cleaned))
+    if not matches:
+        return {}
+    footer_idx = cleaned.rfind("\n}\n\nlocal __cache = {}")
+    if footer_idx == -1:
+        footer_idx = cleaned.rfind("\n}\n")
+    extracted: dict[str, str] = {}
+    for idx, m in enumerate(matches):
+        mod_key = m.group(1)
+        body_start = m.end()
+        seg_end = matches[idx + 1].start() if (idx + 1 < len(matches)) else (footer_idx + 1 if footer_idx != -1 else len(cleaned))
+        chunk = cleaned[body_start:seg_end]
+        chunk = re.sub(r"\n?    end,\s*$", "\n", chunk)
+        extracted[mod_key] = chunk
+    return extracted
+
+
 def bundle_from_dir(src_dir: str, entry: str = "main") -> str:
     sources = collect_sources_from_dir(src_dir)
+    entry_norm = normalize_module_key(entry)
     if len(sources) == 1:
         only_key, only_src = next(iter(sources.items()))
         cleaned = sanitize_lua_source(only_src)
-        if normalize_module_key(only_key) == normalize_module_key(entry) and cleaned.startswith("local __modules = {\n"):
+        if normalize_module_key(only_key) == entry_norm and cleaned.startswith("local __modules = {\n"):
             return cleaned
+
+    for raw_k, raw_src in list(sources.items()):
+        if normalize_module_key(raw_k) == entry_norm:
+            cleaned_entry = sanitize_lua_source(raw_src)
+            if cleaned_entry.startswith("local __modules = {\n"):
+                merged = unpack_consolidated_bundle(cleaned_entry)
+                for sk, sv in sources.items():
+                    sk_norm = normalize_module_key(sk)
+                    if sk_norm != entry_norm:
+                        merged[sk_norm] = sv
+                return bundle_sources(merged, entry=entry)
+            break
+
     return bundle_sources(sources, entry=entry)
 
 

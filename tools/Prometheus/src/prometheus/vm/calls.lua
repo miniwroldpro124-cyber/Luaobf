@@ -4,7 +4,7 @@ local Kind = require('prometheus.ast').AstKind
 local unpackValues = unpack or table.unpack
 
 return function(Compiler, packList, expandable)
-    function Compiler:call(node, count, tail)
+    function Compiler:call(node, count, tail, targetReg)
         local macroMode = self:lphMacroMode(node)
         if macroMode then
             local arg1 = node.args and node.args[1]
@@ -26,7 +26,16 @@ return function(Compiler, packList, expandable)
                     return {}
                 end
                 local reg = self:functionLiteral(arg1, macroMode)
-                if count == 1 then return {reg} end
+                if count == 1 then
+                    if targetReg then
+                        if reg ~= targetReg then
+                            self:emit('MOVE', targetReg, reg)
+                        end
+                        self:free(reg)
+                        return {targetReg}
+                    end
+                    return {reg}
+                end
                 if count == -1 then
                     local tuple = self:alloc()
                     self:emit('ARGS', tuple, {reg}, 0)
@@ -40,7 +49,15 @@ return function(Compiler, packList, expandable)
                 end
                 return results
             end
-            return self:expression(arg1, count)
+            local res = self:expression(arg1, count)
+            if count == 1 and targetReg then
+                if res[1] ~= targetReg then
+                    self:emit('MOVE', targetReg, res[1])
+                end
+                self:free(res[1])
+                return {targetReg}
+            end
+            return res
         end
 
         local fn, fnBorrow, prefix
@@ -70,7 +87,7 @@ return function(Compiler, packList, expandable)
                     registers[#registers + 1] = self:expression(argument, 1)[1]
                 end
             end
-            args = registers
+            args = (arity == 0) and 0 or registers
         else
             args = packList(self, node.args, prefix)
         end
@@ -90,7 +107,7 @@ return function(Compiler, packList, expandable)
             return {}
         end
         local mode = count == 0 and 0 or (count == 1 and 1 or -1)
-        local result = count ~= 0 and self:alloc() or 0
+        local result = (count == 1 and targetReg) or (count ~= 0 and self:alloc() or 0)
         self:emit(fixed and ('CALL' .. arity) or 'CALL', result, fn, args, mode)
         releaseArguments()
         if count == 0 then return {} end

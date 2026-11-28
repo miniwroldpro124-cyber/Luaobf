@@ -1,6 +1,6 @@
--- v9.0 Per-build opcode permutation, per-opcode operand permutations,
--- 9 unified structural _hmode clusters (46/57 base opcodes), 10 jump-safe
--- super-instructions, polymorphic prototype field layouts (9..11 slots), and decoys.
+-- v10.0 Per-build opcode permutation, per-opcode operand permutations,
+-- 9 unified structural _hmode clusters, 16 jump-safe super-instructions,
+-- 5-way polymorphic MBA leaf assignments, polymorphic prototype field layouts (9..11 slots), and decoys.
 -- Compiler IR stays semantic.
 local opcodes = require('prometheus.vm.opcodes')
 local shuffle = require('prometheus.util').shuffle
@@ -27,14 +27,28 @@ local superNames = {
     'MOVE_ADD',
     'LOAD_ADD',
     'LOAD_SUB',
+    'LOAD_MUL',
+    'LOAD_MOD',
+    'LOAD_ADD_CLR',
+    'LOAD_SUB_CLR',
+    'LOAD_MUL_CLR',
+    'LOAD_MOD_CLR',
+    'ADDI',
+    'SUBI',
+    'MULI',
+    'MODI',
+    'ADDI_CLR',
+    'SUBI_CLR',
+    'MULI_CLR',
+    'MODI_CLR',
 }
 
--- 9 unified structural & operator clusters (46 base opcodes with AST-identical leaves)
+-- 9 unified structural & operator clusters (47 base opcodes with AST-identical leaves)
 local clusterDefs = {
     bin   = {'ADD', 'SUB', 'MUL', 'DIV', 'IDIV', 'MOD', 'POW', 'CONCAT'},
     rel   = {'LT', 'LE', 'GT', 'GE', 'EQ', 'NE'},
     una   = {'NOT', 'NEG', 'LEN'},
-    rd    = {'LOAD', 'GLOBAL', 'GETUP', 'GETTABLE', 'GETCELL', 'MOVE'},
+    rd    = {'LOAD', 'LOADI', 'GLOBAL', 'GETUP', 'GETTABLE', 'GETCELL', 'MOVE'},
     wr    = {'SETGLOBAL', 'SETUP', 'SETTABLE', 'SETCELL', 'TABLE'},
     br    = {'JMP', 'JTRUE', 'JFALSE'},
     call  = {'CALL', 'CALL0', 'CALL1', 'CALL2', 'CALL3'},
@@ -54,6 +68,7 @@ end
 
 local NUM_DECOY_VARIANTS = 12
 local NUM_FORMAT_GROUPS = 4
+local NUM_MBA_VARIANTS = 5
 
 local function allSlotPermutations()
     local base = {2, 3, 4, 5}
@@ -78,6 +93,7 @@ local Layout = {
     SUPER_OPCODES = superOpcodes,
     CLUSTER_DEFS = clusterDefs,
     NUM_DECOY_VARIANTS = NUM_DECOY_VARIANTS,
+    NUM_MBA_VARIANTS = NUM_MBA_VARIANTS,
 }
 Layout.__index = Layout
 
@@ -124,6 +140,21 @@ function Layout.new(seed)
         formatPerms[g] = {p[1], p[2], p[3], p[4]}
     end
 
+    -- Assign 5-way polymorphic MBA unmasking variants per cluster (preserving 100% AST-identical cluster leaves)
+    -- and across standalone/super/decoy leaves so all 5 MBA forms appear in every build.
+    local mbaPool = {1, 2, 3, 4, 5}
+    shuffle(mbaPool)
+    local clusterOrder = {'bin', 'rel', 'una', 'rd', 'wr', 'br', 'call', 'tcall', 'ret'}
+    local clusterMba = {}
+    local opCluster = {}
+    for idx, cname in ipairs(clusterOrder) do
+        local mbaVar = mbaPool[((idx - 1) % NUM_MBA_VARIANTS) + 1]
+        clusterMba[cname] = mbaVar
+        for _, opName in ipairs(clusterDefs[cname]) do
+            opCluster[opName] = cname
+        end
+    end
+
     local layout = setmetatable({
         opcodes = {},
         ids = {},
@@ -140,8 +171,11 @@ function Layout.new(seed)
         decoyCount = decoyCount,
         clusters = {},
         hmodeById = {},
+        clusterMba = clusterMba,
+        opcodeMba = {},
     }, Layout)
 
+    local nonClusterIdx = 0
     for i, entry in ipairs(entries) do
         local assignedId = idPool[i]
         local fmtGroup = ((i - 1) % NUM_FORMAT_GROUPS) + 1
@@ -154,6 +188,14 @@ function Layout.new(seed)
         layout.opcodeOperands[entry.name] = permCopy
         layout.operandsById[assignedId] = permCopy
 
+        local cname = opCluster[entry.name]
+        if cname then
+            layout.opcodeMba[entry.name] = clusterMba[cname]
+        else
+            nonClusterIdx = nonClusterIdx + 1
+            layout.opcodeMba[entry.name] = mbaPool[((nonClusterIdx - 1) % NUM_MBA_VARIANTS) + 1]
+        end
+
         if entry.id ~= nil then
             layout.ids[entry.id] = assignedId
             layout.operandsBySemantic[entry.id] = permCopy
@@ -165,7 +207,6 @@ function Layout.new(seed)
     -- Assign per-build non-sequential shuffled byte sub-mode codes (11..249) for each of the 9 unified clusters.
     local byteModePool = {}
     for b = 11, 249 do byteModePool[#byteModePool + 1] = b end
-    local clusterOrder = {'bin', 'rel', 'una', 'rd', 'wr', 'br', 'call', 'tcall', 'ret'}
     for _, cname in ipairs(clusterOrder) do
         local ops = clusterDefs[cname]
         shuffle(byteModePool)

@@ -1,8 +1,9 @@
--- v9.0 Prometheus VM Compiler:
---  * Scoped AST lowering + uncaptured-local register borrowing + LPH_NO_VIRTUALIZE / LPH_JIT / LPH_JIT_MAX fastpaths
---  * Basic-block peephole optimization + 10 jump-safe hot-loop super-instructions
+-- v10.0 Prometheus VM Compiler:
+--  * Scoped AST lowering + uncaptured-local register borrowing + rotated FORLOOP numeric loops
+--  * True native Luau LPH_NO_VIRTUALIZE passthrough (`rootProto.nativeSources` + `proto.nativeId`)
+--  * Basic-block peephole optimization + 16 jump-safe hot-loop pair & triple super-instructions
 --  * Selective 3-tier CFG basic-block physical permutation + algebraic/quadratic-residue/parity opaque predicates
---  * Mandatory per-basic-block rolling `_vst` + join-only `VSTMIX` / jump-fixup convergence + `proto.vstMap` & `proto.constVst`
+--  * Per-build randomized ARX/LCG basic-block rolling `_vst` + join-only `VSTMIX` + `proto.vstMap` & `proto.constVst`
 local Ast = require('prometheus.ast')
 local analyze = require('prometheus.vm.analysis')
 local opcodes = require('prometheus.vm.opcodes')
@@ -10,14 +11,18 @@ local optimize = require('prometheus.vm.optimize')
 local Layout = require('prometheus.vm.layout')
 
 local okUnparser, Unparser = pcall(require, 'prometheus.unparser')
+local okParser, Parser = pcall(require, 'prometheus.parser')
+local okVisit, visitast = pcall(require, 'prometheus.visitast')
 
 local K = Ast.AstKind
 local SUPER = Layout.SUPER_OPCODES
 
 local OP_LOAD = opcodes.LOAD
+local OP_LOADI = opcodes.LOADI
 local OP_NIL = opcodes.NIL
 local OP_MOVE = opcodes.MOVE
 local OP_CLEAR = opcodes.CLEAR
+local OP_CLEAR2 = opcodes.CLEAR2
 local OP_CLEARS = opcodes.CLEARS
 local OP_GETUP = opcodes.GETUP
 local OP_GLOBAL = opcodes.GLOBAL
@@ -38,6 +43,7 @@ local OP_LT = opcodes.LT
 local OP_EQ = opcodes.EQ
 local OP_FORPREP = opcodes.FORPREP
 local OP_FORCHECK = opcodes.FORCHECK
+local OP_FORLOOP = opcodes.FORLOOP
 local OP_VSTMIX = opcodes.VSTMIX
 
 local OP_LOAD_GETTABLE = SUPER.LOAD_GETTABLE
@@ -50,6 +56,20 @@ local OP_GLOBAL_MOVE = SUPER.GLOBAL_MOVE
 local OP_MOVE_ADD = SUPER.MOVE_ADD
 local OP_LOAD_ADD = SUPER.LOAD_ADD
 local OP_LOAD_SUB = SUPER.LOAD_SUB
+local OP_LOAD_MUL = SUPER.LOAD_MUL
+local OP_LOAD_MOD = SUPER.LOAD_MOD
+local OP_LOAD_ADD_CLR = SUPER.LOAD_ADD_CLR
+local OP_LOAD_SUB_CLR = SUPER.LOAD_SUB_CLR
+local OP_LOAD_MUL_CLR = SUPER.LOAD_MUL_CLR
+local OP_LOAD_MOD_CLR = SUPER.LOAD_MOD_CLR
+local OP_ADDI = SUPER.ADDI
+local OP_SUBI = SUPER.SUBI
+local OP_MULI = SUPER.MULI
+local OP_MODI = SUPER.MODI
+local OP_ADDI_CLR = SUPER.ADDI_CLR
+local OP_SUBI_CLR = SUPER.SUBI_CLR
+local OP_MULI_CLR = SUPER.MULI_CLR
+local OP_MODI_CLR = SUPER.MODI_CLR
 
 local isTerminal = {
     [opcodes.RETURN] = true,
@@ -68,6 +88,7 @@ local isControlFlow = {
     [OP_JMP] = true,
     [OP_JFALSE] = true,
     [OP_JTRUE] = true,
+    [OP_FORLOOP] = true,
 }
 for op in pairs(isTerminal) do
     isControlFlow[op] = true
@@ -80,8 +101,9 @@ local LPH_MACROS = {
 }
 
 local MOD32 = 4294967296
-local VST_MUL = 1664525
-local VST_INC = 1013904223
+local DEFAULT_VST_MUL = 1664525
+local DEFAULT_VST_INC = 1013904223
+local DEFAULT_VST_SHR = 13
 
 -- Precompute 8-bit XOR lookup table once at module load for fast 32-bit XOR during compilation.
 local XOR8 = {}
@@ -121,17 +143,11 @@ local function rshift32(a, k)
     return math.floor(math.floor(a % MOD32) / (2 ^ k))
 end
 
-local function stepVst32(curVst)
-    -- Non-linear ARX step: combines Z/2^32Z affine LCG with GF(2) right-shift XOR (defeats 2-adic/XOR cancellation)
-    local lcg = (curVst * VST_MUL + VST_INC) % MOD32
-    return bxor32(lcg, rshift32(curVst, 13))
-end
-
-local function stepPrng32(s)
+local function stepPrng32(s, mul, inc)
     s = bxor32(s, lshift32(s, 13))
     s = bxor32(s, rshift32(s, 17))
     s = bxor32(s, lshift32(s, 5))
-    s = (s * 1664525 + 1013904223) % MOD32
+    s = (s * (mul or DEFAULT_VST_MUL) + (inc or DEFAULT_VST_INC)) % MOD32
     if s == 0 then s = 0x6D2B79F5 end
     return s
 end
@@ -171,11 +187,11 @@ local function classifyProtoTier(proto)
     for pc = 1, count do
         local op = code[pc][1]
         if op == OP_TABLE or op == OP_SETTABLE or op == OP_LOAD_SETTABLE
-            or op == OP_EXPAND or op == OP_LOAD or op == OP_LOAD_LOAD or op == OP_CLOSURE then
+            or op == OP_EXPAND or op == OP_LOAD or op == OP_LOADI or op == OP_LOAD_LOAD or op == OP_CLOSURE then
             tableDataOps = tableDataOps + 1
         elseif op == OP_JMP or op == OP_JFALSE or op == OP_JTRUE then
             branchOps = branchOps + 1
-        elseif op == OP_FORPREP or op == OP_FORCHECK then
+        elseif op == OP_FORPREP or op == OP_FORCHECK or op == OP_FORLOOP then
             loopOps = loopOps + 1
             branchOps = branchOps + 1
         end
@@ -214,6 +230,9 @@ local function scrambleCFG(proto)
             if pc < count then isLeader[pc + 1] = true end
         elseif op == OP_JFALSE or op == OP_JTRUE then
             if ins[3] >= 1 and ins[3] <= count then isLeader[ins[3]] = true end
+            if pc < count then isLeader[pc + 1] = true end
+        elseif op == OP_FORLOOP then
+            if ins[4] >= 1 and ins[4] <= count then isLeader[ins[4]] = true end
             if pc < count then isLeader[pc + 1] = true end
         elseif isControlFlow[op] then
             if pc < count then isLeader[pc + 1] = true end
@@ -303,6 +322,9 @@ local function scrambleCFG(proto)
             elseif op == OP_JFALSE or op == OP_JTRUE then
                 local tb = startToBlock[ins[3]]
                 ins._targetId = tb and origBlockMap[tb] or nil
+            elseif op == OP_FORLOOP then
+                local tb = startToBlock[ins[4]]
+                ins._targetId = tb and origBlockMap[tb] or nil
             end
         end
     end
@@ -330,27 +352,28 @@ local function scrambleCFG(proto)
             local dKind = math.random(1, 3)
             local dk = addConst(math.random(19, 4093))
             local backTarget = math.random(1, realCount)
+            local clrOp = OP_CLEAR2 or OP_CLEARS
             local dInsns
             if dKind == 1 then
                 dInsns = {
                     {OP_LOAD, rA, dk},
                     {OP_ADD, rB, rA, rA},
                     {OP_MUL, rA, rB, rA},
-                    {OP_CLEARS, {rA, rB}},
+                    OP_CLEAR2 and {OP_CLEAR2, rA, rB} or {clrOp, {rA, rB}},
                     {OP_JMP, 0, _targetId = backTarget},
                 }
             elseif dKind == 2 then
                 dInsns = {
                     {OP_LOAD, rA, dk},
                     {OP_SUB, rB, rA, rA},
-                    {OP_CLEARS, {rA, rB}},
+                    OP_CLEAR2 and {OP_CLEAR2, rA, rB} or {clrOp, {rA, rB}},
                     {OP_JMP, 0, _targetId = backTarget},
                 }
             else
                 dInsns = {
                     {OP_NIL, rA},
                     {OP_MOVE, rB, rA},
-                    {OP_CLEARS, {rA, rB}},
+                    OP_CLEAR2 and {OP_CLEAR2, rA, rB} or {clrOp, {rA, rB}},
                     {OP_JMP, 0, _targetId = backTarget},
                 }
             end
@@ -368,7 +391,6 @@ local function scrambleCFG(proto)
         local j = math.random(1, i)
         rest[i], rest[j] = rest[j], rest[i]
     end
-    -- Ensure non-trivial permutation whenever possible so blocks don't accidentally stay identity-ordered
     if #rest >= 2 then
         local allSame = true
         for i = 1, #rest do
@@ -390,7 +412,6 @@ local function scrambleCFG(proto)
         return id
     end
 
-    -- Emit permuted blocks, injecting algebraic opaque predicates on entry (and 1 interior block on larger functions)
     local emitted = {}
     local blockStartPc = {}
     local predicatesEmitted = 0
@@ -405,7 +426,6 @@ local function scrambleCFG(proto)
             local dTarget = nextDeadId()
             local pKind = math.random(1, 3)
             if pKind == 1 then
-                -- Quadratic non-residue mod 4: for all integers k, (k * k) % 4 is in {0, 1}, NEVER 3 (always false)
                 local ck = addConst(math.random(41, 9973))
                 emitted[#emitted + 1] = {OP_LOAD, rA, ck}
                 emitted[#emitted + 1] = {OP_MUL, rA, rA, rA}
@@ -416,7 +436,6 @@ local function scrambleCFG(proto)
                 emitted[#emitted + 1] = {OP_CLEAR, rB}
                 emitted[#emitted + 1] = {OP_JTRUE, rA, 0, _targetId = dTarget}
             elseif pKind == 2 then
-                -- Euler consecutive-integer parity: (k^2 + k) % 2 == 0 < 1 for all integers k (always true)
                 local ck = addConst(math.random(37, 8191))
                 emitted[#emitted + 1] = {OP_LOAD, rA, ck}
                 emitted[#emitted + 1] = {OP_MUL, rB, rA, rA}
@@ -428,7 +447,6 @@ local function scrambleCFG(proto)
                 emitted[#emitted + 1] = {OP_CLEAR, rB}
                 emitted[#emitted + 1] = {OP_JFALSE, rA, 0, _targetId = dTarget}
             else
-                -- Non-zero difference square: (k1 - k2)^2 >= 1 for distinct integers k1 ~= k2, so < 1 is always false
                 local v1 = math.random(53, 4093)
                 local v2 = v1 + math.random(7, 509)
                 local ck1 = addConst(v1)
@@ -466,12 +484,16 @@ local function scrambleCFG(proto)
                 ins[2] = targetPc
             elseif op == OP_JFALSE or op == OP_JTRUE then
                 ins[3] = targetPc
+            elseif op == OP_FORLOOP then
+                ins[4] = targetPc
             end
             ins._targetId = nil
         elseif op == OP_JMP and ins[2] > count then
             ins[2] = endPc
         elseif (op == OP_JFALSE or op == OP_JTRUE) and ins[3] > count then
             ins[3] = endPc
+        elseif op == OP_FORLOOP and ins[4] > count then
+            ins[4] = endPc
         end
     end
 
@@ -479,12 +501,18 @@ local function scrambleCFG(proto)
     return proto
 end
 
--- Phase B: Mandatory per-basic-block rolling `_vst` + minimal join-only `VSTMIX` + jump fixups + `vstMap` & `constVst`
-local function assignRollingVst(proto)
+-- Phase B: Per-build randomized ARX/LCG basic-block rolling `_vst` + join-only `VSTMIX` + jump fixups + `vstMap` & `constVst`
+local function assignRollingVst(proto, compileOpts)
     local emitted = proto.code
     local nEmitted = #emitted
+    local vstMul = (compileOpts and compileOpts.vst_mul) or DEFAULT_VST_MUL
+    local vstInc = (compileOpts and compileOpts.vst_inc) or DEFAULT_VST_INC
+    local vstShr = (compileOpts and compileOpts.vst_shr) or DEFAULT_VST_SHR
     local pSeed = math.random(1, 0x7FFFFFFF)
     proto.vstSeed = pSeed
+    proto.vstMul = vstMul
+    proto.vstInc = vstInc
+    proto.vstShr = vstShr
 
     if nEmitted == 0 then
         proto.blockVst = {}
@@ -493,9 +521,12 @@ local function assignRollingVst(proto)
         return proto
     end
 
+    local function stepVst(curVst)
+        local lcg = (curVst * vstMul + vstInc) % MOD32
+        return bxor32(lcg, rshift32(curVst, vstShr))
+    end
+
     -- 1. Collect all jump/branch target PCs (`isJumpTarget[t] == true`).
-    --    `VSTMIX` is ONLY needed on fallthrough into a jump target (`isJumpTarget[pc + 1]`),
-    --    eliminating 100% of inner-loop fallthrough `VSTMIX` overhead!
     local isJumpTarget = {}
     for pc = 1, nEmitted do
         local ins = emitted[pc]
@@ -505,6 +536,9 @@ local function assignRollingVst(proto)
             if t >= 1 and t <= nEmitted then isJumpTarget[t] = true end
         elseif op == OP_JFALSE or op == OP_JTRUE then
             local t = ins[3]
+            if t >= 1 and t <= nEmitted then isJumpTarget[t] = true end
+        elseif op == OP_FORLOOP then
+            local t = ins[4]
             if t >= 1 and t <= nEmitted then isJumpTarget[t] = true end
         end
     end
@@ -532,13 +566,12 @@ local function assignRollingVst(proto)
             ins[2] = oldPcToNew[ins[2]] or (nFinal + 1)
         elseif op == OP_JFALSE or op == OP_JTRUE then
             ins[3] = oldPcToNew[ins[3]] or (nFinal + 1)
+        elseif op == OP_FORLOOP then
+            ins[4] = oldPcToNew[ins[4]] or (nFinal + 1)
         end
     end
 
     -- 3. Identify basic-block entry leaders where incoming edges must converge to `blockVst[pc]`.
-    --    Note: a non-target instruction immediately following `JTRUE`/`JFALSE` has ONLY the fallthrough
-    --    predecessor (so it inherits `afterDisp` directly without `VSTMIX`), whereas every jump target
-    --    and post-`VSTMIX`/post-unconditional boundary gets its own seeded 32-bit `blockVst[pc]`.
     local fLeader = {[1] = true}
     for pc = 1, nFinal do
         local ins = finalCode[pc]
@@ -548,19 +581,20 @@ local function assignRollingVst(proto)
             if pc < nFinal then fLeader[pc + 1] = true end
         elseif op == OP_JFALSE or op == OP_JTRUE then
             if ins[3] >= 1 and ins[3] <= nFinal then fLeader[ins[3]] = true end
+        elseif op == OP_FORLOOP then
+            if ins[4] >= 1 and ins[4] <= nFinal then fLeader[ins[4]] = true end
         elseif op == OP_VSTMIX or isTerminal[op] then
             if pc < nFinal then fLeader[pc + 1] = true end
         end
     end
 
-    -- Assign distinct per-prototype deterministic 32-bit entry `_vst` keys to each basic block leader.
     local rngState = pSeed
     local usedStates = {[0] = true}
     local blockVst = {[1] = 0}
     for pc = 2, nFinal do
         if fLeader[pc] then
             repeat
-                rngState = stepPrng32(bxor32(rngState, pc * 2654435761 % MOD32))
+                rngState = stepPrng32(bxor32(rngState, pc * 2654435761 % MOD32), vstMul, vstInc)
             until not usedStates[rngState]
             usedStates[rngState] = true
             blockVst[pc] = rngState
@@ -568,7 +602,7 @@ local function assignRollingVst(proto)
     end
 
     -- 4. Single forward pass: compute live `afterDisp` at every PC, patch edge convergence fixups
-    --    onto `JMP[3]`, `JTRUE[4]`/`JFALSE[4]`, and `VSTMIX[2]`, and populate `proto.vstMap` + `proto.constVst`!
+    --    onto `JMP[3]`, `JTRUE[4]`/`JFALSE[4]`, `FORLOOP[5]`, and `VSTMIX[2]`, and populate `proto.vstMap` + `proto.constVst`!
     local vstMap = {}
     local constVst = {}
     local seenConstIdx = {}
@@ -578,7 +612,7 @@ local function assignRollingVst(proto)
         if blockVst[pc] ~= nil then
             curVst = blockVst[pc]
         end
-        local afterDisp = stepVst32(curVst)
+        local afterDisp = stepVst(curVst)
         vstMap[pc] = afterDisp
         local vst16 = afterDisp % 65536
 
@@ -602,7 +636,6 @@ local function assignRollingVst(proto)
                 seenConstIdx[kidx] = true
                 constVst[kidx] = afterDisp
             elseif constVst[kidx] ~= afterDisp then
-                -- Split multi-block constant reference into a dedicated slot bound to this PC's exact live `_vst`
                 local newIdx = #proto.constants + 1
                 proto.constants[newIdx] = proto.constants[kidx]
                 ins[slotPos] = newIdx
@@ -615,7 +648,9 @@ local function assignRollingVst(proto)
             bindConstSlot(3)
         elseif op == OP_SETGLOBAL then
             bindConstSlot(2)
-        elseif op == OP_LOAD_GETTABLE or op == OP_LOAD_SETTABLE or op == OP_LOAD_ADD or op == OP_LOAD_SUB then
+        elseif op == OP_LOAD_GETTABLE or op == OP_LOAD_SETTABLE
+            or op == OP_LOAD_ADD or op == OP_LOAD_SUB or op == OP_LOAD_MUL or op == OP_LOAD_MOD
+            or op == OP_LOAD_ADD_CLR or op == OP_LOAD_SUB_CLR or op == OP_LOAD_MUL_CLR or op == OP_LOAD_MOD_CLR then
             bindConstSlot(4)
         elseif op == OP_LOAD_LOAD then
             bindConstSlot(3)
@@ -636,6 +671,12 @@ local function assignRollingVst(proto)
             ins[3] = bxor32(rawTarget, vst16)
             ins[4] = bxor32(afterDisp, targetState)
             curVst = afterDisp
+        elseif op == OP_FORLOOP then
+            local rawTarget = ins[4]
+            local targetState = blockVst[rawTarget] or 0
+            ins[4] = bxor32(rawTarget, vst16)
+            ins[5] = bxor32(afterDisp, targetState)
+            curVst = afterDisp
         elseif op == OP_VSTMIX then
             local nextState = blockVst[pc + 1] or 0
             ins[2] = bxor32(afterDisp, nextState)
@@ -645,10 +686,9 @@ local function assignRollingVst(proto)
         end
     end
 
-    -- Ensure any unreferenced constant slots still receive non-zero deterministic `constVst`
     for i = 1, #proto.constants do
         if constVst[i] == nil then
-            rngState = stepPrng32(rngState)
+            rngState = stepPrng32(rngState, vstMul, vstInc)
             constVst[i] = rngState
         end
     end
@@ -660,13 +700,44 @@ local function assignRollingVst(proto)
     return proto
 end
 
-local function obfuscateCFG(proto)
-    if proto._v9Done then
+local function obfuscateCFG(proto, compileOpts)
+    if proto._v10Done then
         return proto
     end
-    proto._v9Done = true
+    proto._v10Done = true
     scrambleCFG(proto)
-    return assignRollingVst(proto)
+    return assignRollingVst(proto, compileOpts)
+end
+
+local function tryFuseTriple(i1, i2, i3)
+    local op1, op2, op3 = i1[1], i2[1], i3[1]
+    if isControlFlow[op1] or isControlFlow[op2] or isControlFlow[op3] then
+        return nil
+    end
+    if op1 == OP_LOAD and op3 == OP_CLEAR and i3[2] == i1[2] and i2[4] == i1[2]
+        and i2[2] ~= i1[2] and i2[3] ~= i1[2] then
+        if op2 == OP_ADD then
+            return {OP_LOAD_ADD_CLR, i2[2], i2[3], i1[3], i1[2]}
+        elseif op2 == OP_SUB then
+            return {OP_LOAD_SUB_CLR, i2[2], i2[3], i1[3], i1[2]}
+        elseif op2 == OP_MUL then
+            return {OP_LOAD_MUL_CLR, i2[2], i2[3], i1[3], i1[2]}
+        elseif op2 == OP_MOD then
+            return {OP_LOAD_MOD_CLR, i2[2], i2[3], i1[3], i1[2]}
+        end
+    elseif op1 == OP_LOADI and op3 == OP_CLEAR and i3[2] == i1[2] and i2[4] == i1[2]
+        and i2[2] ~= i1[2] and i2[3] ~= i1[2] then
+        if op2 == OP_ADD then
+            return {OP_ADDI_CLR, i2[2], i2[3], i1[3], i1[2]}
+        elseif op2 == OP_SUB then
+            return {OP_SUBI_CLR, i2[2], i2[3], i1[3], i1[2]}
+        elseif op2 == OP_MUL then
+            return {OP_MULI_CLR, i2[2], i2[3], i1[3], i1[2]}
+        elseif op2 == OP_MOD then
+            return {OP_MODI_CLR, i2[2], i2[3], i1[3], i1[2]}
+        end
+    end
+    return nil
 end
 
 local function tryFusePair(i1, i2)
@@ -676,55 +747,58 @@ local function tryFusePair(i1, i2)
     end
     if op1 == OP_LOAD then
         if op2 == OP_GETTABLE and i2[4] == i1[2] then
-            -- R[d] = K(c); R[a] = R[b][R[d]]
             return {OP_LOAD_GETTABLE, i2[2], i2[3], i1[3], i1[2]}
         elseif op2 == OP_SETTABLE and i2[4] == i1[2] then
-            -- R[d] = K(c); R[a][R[b]] = R[d]
             return {OP_LOAD_SETTABLE, i2[2], i2[3], i1[3], i1[2]}
         elseif op2 == OP_ADD and i2[4] == i1[2] then
-            -- R[d] = K(c); R[a] = R[b] + R[d]
             return {OP_LOAD_ADD, i2[2], i2[3], i1[3], i1[2]}
         elseif op2 == OP_SUB and i2[4] == i1[2] then
-            -- R[d] = K(c); R[a] = R[b] - R[d]
             return {OP_LOAD_SUB, i2[2], i2[3], i1[3], i1[2]}
+        elseif op2 == OP_MUL and i2[4] == i1[2] then
+            return {OP_LOAD_MUL, i2[2], i2[3], i1[3], i1[2]}
+        elseif op2 == OP_MOD and i2[4] == i1[2] then
+            return {OP_LOAD_MOD, i2[2], i2[3], i1[3], i1[2]}
         elseif op2 == OP_LOAD then
-            -- R[a] = K(b); R[c] = K(d)
             return {OP_LOAD_LOAD, i1[2], i1[3], i2[2], i2[3]}
+        end
+    elseif op1 == OP_LOADI then
+        if op2 == OP_ADD and i2[4] == i1[2] then
+            return {OP_ADDI, i2[2], i2[3], i1[3], i1[2]}
+        elseif op2 == OP_SUB and i2[4] == i1[2] then
+            return {OP_SUBI, i2[2], i2[3], i1[3], i1[2]}
+        elseif op2 == OP_MUL and i2[4] == i1[2] then
+            return {OP_MULI, i2[2], i2[3], i1[3], i1[2]}
+        elseif op2 == OP_MOD and i2[4] == i1[2] then
+            return {OP_MODI, i2[2], i2[3], i1[3], i1[2]}
         end
     elseif op1 == OP_MOVE then
         if op2 == OP_ADD and i2[4] == i1[2] and i2[3] ~= i1[2] then
-            -- R[a] = R[b]; R[c] = R[d] + R[a]
             return {OP_MOVE_ADD, i1[2], i1[3], i2[2], i2[3]}
         elseif op2 == OP_MOVE then
-            -- R[a] = R[b]; R[c] = R[d]
             return {OP_MOVE_MOVE, i1[2], i1[3], i2[2], i2[3]}
         elseif op2 == OP_CLEAR then
-            -- R[a] = R[b]; R[c] = nil
             return {OP_MOVE_CLEAR, i1[2], i1[3], i2[2]}
         end
     elseif op1 == OP_GETUP then
         if op2 == OP_LOAD then
-            -- R[a] = U[b][1]; R[c] = K(d)
             return {OP_GETUP_LOAD, i1[2], i1[3], i2[2], i2[3]}
         end
     elseif op1 == OP_GLOBAL then
         if op2 == OP_MOVE then
-            -- R[a] = Env[K(b)]; R[c] = R[d]
             return {OP_GLOBAL_MOVE, i1[2], i1[3], i2[2], i2[3]}
         end
     end
     return nil
 end
 
-local function fuseSuperInstructions(proto)
+local function fuseSuperInstructions(proto, compileOpts)
     for _, child in ipairs(proto.children or {}) do
-        fuseSuperInstructions(child)
+        fuseSuperInstructions(child, compileOpts)
     end
 
     local code = proto.code
     local count = #code
     if count >= 2 then
-        -- Collect every branch/jump target PC and basic-block boundary before fusing.
         local isBoundary = {[1] = true, [count + 1] = true}
         for pc = 1, count do
             local ins = code[pc]
@@ -734,6 +808,9 @@ local function fuseSuperInstructions(proto)
                 isBoundary[pc + 1] = true
             elseif op == OP_JFALSE or op == OP_JTRUE then
                 isBoundary[ins[3]] = true
+                isBoundary[pc + 1] = true
+            elseif op == OP_FORLOOP then
+                isBoundary[ins[4]] = true
                 isBoundary[pc + 1] = true
             elseif isControlFlow[op] then
                 isBoundary[pc + 1] = true
@@ -745,10 +822,31 @@ local function fuseSuperInstructions(proto)
         local pc = 1
         while pc <= count do
             local newPc = #fusedCode + 1
-            if pc < count and not isBoundary[pc + 1] then
-                local fused = tryFusePair(code[pc], code[pc + 1])
-                if fused then
-                    fusedCode[newPc] = fused
+            if pc + 1 < count and not isBoundary[pc + 1] and not isBoundary[pc + 2] then
+                local fused3 = tryFuseTriple(code[pc], code[pc + 1], code[pc + 2])
+                if fused3 then
+                    fusedCode[newPc] = fused3
+                    oldToNew[pc] = newPc
+                    oldToNew[pc + 1] = newPc
+                    oldToNew[pc + 2] = newPc
+                    pc = pc + 3
+                else
+                    local fused2 = tryFusePair(code[pc], code[pc + 1])
+                    if fused2 then
+                        fusedCode[newPc] = fused2
+                        oldToNew[pc] = newPc
+                        oldToNew[pc + 1] = newPc
+                        pc = pc + 2
+                    else
+                        fusedCode[newPc] = code[pc]
+                        oldToNew[pc] = newPc
+                        pc = pc + 1
+                    end
+                end
+            elseif pc < count and not isBoundary[pc + 1] then
+                local fused2 = tryFusePair(code[pc], code[pc + 1])
+                if fused2 then
+                    fusedCode[newPc] = fused2
                     oldToNew[pc] = newPc
                     oldToNew[pc + 1] = newPc
                     pc = pc + 2
@@ -765,7 +863,6 @@ local function fuseSuperInstructions(proto)
         end
         oldToNew[count + 1] = #fusedCode + 1
 
-        -- Remap all jump and conditional branch target PCs after compaction.
         for i = 1, #fusedCode do
             local ins = fusedCode[i]
             local op = ins[1]
@@ -773,12 +870,28 @@ local function fuseSuperInstructions(proto)
                 ins[2] = assert(oldToNew[ins[2]], 'Unmapped JMP target PC')
             elseif op == OP_JFALSE or op == OP_JTRUE then
                 ins[3] = assert(oldToNew[ins[3]], 'Unmapped branch target PC')
+            elseif op == OP_FORLOOP then
+                ins[4] = assert(oldToNew[ins[4]], 'Unmapped FORLOOP target PC')
             end
         end
 
         proto.code = fusedCode
     end
-    return obfuscateCFG(proto)
+    return obfuscateCFG(proto, compileOpts)
+end
+
+local function nodeHasMacroGlobal(fnNode)
+    if not okVisit or not visitast then return false end
+    local found = false
+    visitast(fnNode, function(n)
+        if n.kind == K.GlobalVariableExpression or n.kind == K.VariableExpression then
+            local vname = n.scope and n.scope.variables and n.scope.variables[n.id]
+            if vname == 'LPH_OBFUSCATED' or (vname and LPH_MACROS[vname]) then
+                found = true
+            end
+        end
+    end, nil)
+    return found
 end
 
 local Compiler = {}
@@ -789,16 +902,22 @@ function Compiler:new(analysis, node, parent, vmMode)
     local isNoVirt = (mode == 'no_virtualize')
     local isJit = (mode == 'jit' or mode == 'jit_max' or isNoVirt)
     local isJitMax = (mode == 'jit_max' or isNoVirt)
+    local proto = {
+        code = {}, constants = {}, children = {}, captures = {},
+        params = {}, vararg = node.kind == 'TopNode', maxRegister = 0,
+        vmMode = mode,
+        noVirtualize = isNoVirt,
+        jit = isJit,
+        jitMax = isJitMax,
+    }
+    local rootProto = parent and parent.rootProto or proto
+    if not parent then
+        rootProto.nativeSources = {}
+    end
     local compiler = setmetatable({
         analysis = analysis, owner = node.body.scope, parent = parent,
-        proto = {
-            code = {}, constants = {}, children = {}, captures = {},
-            params = {}, vararg = node.kind == 'TopNode', maxRegister = 0,
-            vmMode = mode,
-            noVirtualize = isNoVirt,
-            jit = isJit,
-            jitMax = isJitMax,
-        },
+        proto = proto,
+        rootProto = rootProto,
         locals = {}, upvalues = {}, constantIds = {}, registers = {}, freeRegisters = {},
         scopeStack = {}, loops = {},
     }, self)
@@ -866,6 +985,42 @@ function Compiler:alloc()
     return register
 end
 
+function Compiler:allocConsecutive(count)
+    local freeSet = {}
+    for _, r in ipairs(self.freeRegisters) do freeSet[r] = true end
+    local bestBase = nil
+    for r in pairs(freeSet) do
+        local ok = true
+        for k = 1, count - 1 do
+            if not freeSet[r + k] then ok = false; break end
+        end
+        if ok and (bestBase == nil or r < bestBase) then
+            bestBase = r
+        end
+    end
+    if bestBase then
+        local newFree = {}
+        for _, r in ipairs(self.freeRegisters) do
+            if r < bestBase or r >= bestBase + count then
+                newFree[#newFree + 1] = r
+            end
+        end
+        self.freeRegisters = newFree
+        for k = 0, count - 1 do
+            assert(not self.registers[bestBase + k], 'Register already allocated')
+            self.registers[bestBase + k] = 'temporary'
+        end
+        return bestBase
+    end
+    local base = self.proto.maxRegister + 1
+    self.proto.maxRegister = base + count - 1
+    for k = 0, count - 1 do
+        assert(not self.registers[base + k], 'Register already allocated')
+        self.registers[base + k] = 'temporary'
+    end
+    return base
+end
+
 function Compiler:free(register)
     assert(self.registers[register] == 'temporary', 'Cannot release register ' .. tostring(register))
     self:emit('CLEAR', register)
@@ -892,7 +1047,6 @@ function Compiler:constant(value)
     assert(value ~= nil, 'Nil is represented by its own instruction')
     local ids = self.constantIds[type(value)]
     if not ids then ids = {}; self.constantIds[type(value)] = ids end
-    -- NaN cannot be a table key; signed zero must not collapse into positive zero.
     local key = value
     if type(value) == 'number' and value == 0 then
         key = 1 / value < 0 and 'negative-zero' or 'positive-zero'
@@ -908,10 +1062,10 @@ function Compiler:load(value)
     local register = self:alloc()
     if value == nil then self:emit('NIL', register)
     elseif type(value) == 'number' and value == 0 and 1 / value < 0 then
-        -- Lua 5.1 merges signed-zero literals in one native function's constants.
-        -- Materialize the sign with a VM operation so it cannot be lost in emitted data.
         self:emit('LOAD', register, self:constant(0))
         self:emit('NEG', register, register)
+    elseif type(value) == 'number' and value == math.floor(value) and value >= 0 and value <= 1073741823 then
+        self:emit('LOADI', register, value)
     else self:emit('LOAD', register, self:constant(value)) end
     return register
 end
@@ -975,12 +1129,21 @@ function Compiler:functionLiteral(node, vmMode)
     end
     local child = Compiler:new(self.analysis, node, self, inheritMode)
     local proto = child:finish(node)
-    if proto.noVirtualize and #proto.captures == 0 and okUnparser and Unparser then
+    if proto.noVirtualize and #proto.captures == 0 and okUnparser and Unparser and not nodeHasMacroGlobal(node) then
         local okSrc, rawExpr = pcall(function()
-            local s = Unparser:new({ LuaVersion = 'LuaU', PrettyPrint = false }):unparseExpression(node, 0)
-            return (s:gsub('[\r\n]+', ' '))
+            local s = Unparser:new({ LuaVersion = 'Lua51', PrettyPrint = false }):unparseExpression(node, 0)
+            local flat = s:gsub('[\r\n]+', ' ')
+            if okParser and Parser then
+                Parser:new({ LuaVersion = 'Lua51' }):parse('return ' .. flat, 'nv_check')
+            end
+            return flat
         end)
         if okSrc and type(rawExpr) == 'string' and #rawExpr > 0 then
+            local rp = self.rootProto or self.proto
+            rp.nativeSources = rp.nativeSources or {}
+            local nid = #rp.nativeSources + 1
+            rp.nativeSources[nid] = rawExpr
+            proto.nativeId = nid
             proto.nativeSource = rawExpr
         end
     end
@@ -991,10 +1154,10 @@ function Compiler:functionLiteral(node, vmMode)
     return register
 end
 
-function Compiler:compile(ast)
+function Compiler:compile(ast, compileOpts)
     local compiler = Compiler:new(analyze(ast), ast)
     local optimized = optimize(compiler:finish(ast))
-    return fuseSuperInstructions(optimized)
+    return fuseSuperInstructions(optimized, compileOpts)
 end
 
 require('prometheus.vm.expressions')(Compiler)

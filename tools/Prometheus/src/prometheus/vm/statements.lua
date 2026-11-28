@@ -110,24 +110,41 @@ return function(Compiler)
 	end
 
 	local function compileNumericFor(self, node)
-		local control = emitList(self, {node.initialValue, node.finalValue, node.incrementBy}, 3)
-		self:emit("FORPREP", control[1], control[2], control[3])
-		local record = loopRecord(self, node)
-		local check = self:position()
+		local initVals = emitList(self, {node.initialValue, node.finalValue, node.incrementBy}, 3)
+		local c1 = self:allocConsecutive(3)
+		local c2, c3 = c1 + 1, c1 + 2
+		self:emit("MOVE", c1, initVals[1])
+		self:emit("MOVE", c2, initVals[2])
+		self:emit("MOVE", c3, initVals[3])
+		release(self, initVals)
+
+		self:emit("FORPREP", c1, c2, c3)
 		local ok = self:alloc()
-		self:emit("FORCHECK", ok, control[1], control[2], control[3])
+		self:emit("FORCHECK", ok, c1, c2, c3)
 		local exit = self:emit("JFALSE", ok, 0)
-		self:initVariable(node.scope, node.id, control[1])
+		self:free(ok)
+
+		local isCap = self:isCaptured(node.scope, node.id)
+		local loopVarReg = self:localRegister(node.scope, node.id)
+		if not isCap then
+			self:emit("MOVE", loopVarReg, c1)
+		end
+
+		local record = loopRecord(self, node)
+		local bodyStart = self:position()
+		if isCap then
+			self:emit("CELL", loopVarReg, c1)
+		end
 		self:block(node.body, true)
 		local advance = self:position()
-		self:emit("ADD", control[1], control[1], control[3])
-		self:emit("JMP", check)
+		self:emit("FORLOOP", c1, isCap and 0 or loopVarReg, bodyStart, 0)
 		local endPos = self:position()
 		self:patch(exit, 2, endPos)
 		finishLoop(self, record, endPos, advance)
-		self:free(ok)
-		self:emit("CLEAR", self:localRegister(node.scope, node.id))
-		release(self, control)
+		self:emit("CLEAR", loopVarReg)
+		self:free(c3)
+		self:free(c2)
+		self:free(c1)
 	end
 
 	local function compileGenericFor(self, node)
@@ -225,6 +242,9 @@ return function(Compiler)
 					self:emit("GETTABLE", dstReg, base, key)
 					if not kBorrow then self:free(key) end
 					if not bBorrow then self:free(base) end
+					return
+				elseif rhs.kind == K.FunctionCallExpression or rhs.kind == K.PassSelfFunctionCallExpression then
+					self:call(rhs, 1, false, dstReg)
 					return
 				end
 			elseif lhs.kind == K.AssignmentIndexing then

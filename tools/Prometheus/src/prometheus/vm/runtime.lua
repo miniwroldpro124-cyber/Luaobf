@@ -1,18 +1,18 @@
--- v9.0 Stage-2 VM Runtime Builder:
---  * 9 Unified Structural & Operator Clusters (46/57 base opcodes merged behind encrypted `_hmode`)
---  * Multi-Dispatcher Interleaved CFF Loop (`ST_FETCH` <-> `ST_DISP_LO` <-> `ST_DISP_HI`) with 1-step hot inline chaining
---  * True Basic-Block Rolling `_vst` + Edge-Convergent Jump Fixups (`JMP`, `JTRUE`, `JFALSE`, `VSTMIX`) -> dual-challenge `K`
---  * Weak-Keyed Closure Registry `_reg_closures` (`__mode = "k"`) -> 100% GC collection of unreferenced loop closures (6h AFK flat heap)
---  * 100% Inlined MBA Operand Unmasking across all base, super, cluster & decoy leaves (ZERO `_um` function call frames)
---  * Fast Vararg-Free Parameter Unpack (`local p1, p2, p3 = ...`) + 10 Jump-Safe Super-Instructions (`MOVE_ADD`, `LOAD_ADD`, `LOAD_SUB`)
---  * Zero `getfenv`/`setfenv` on `--target=luau` and max locals per scope strictly < 32.
+-- v10.0 Stage-2 VM Runtime Builder:
+--  * Packed 20-byte Luau `buffer` Bytecode Execution (`__UPV_BRU32__`) -> ZERO instruction tables on heap
+--  * Fused `FORLOOP` + `CLEAR2`/`CLEAR3` + `LOAD_*_CLR` Super-Instructions + Single-Turn Cluster Chaining
+--  * True Native Luau `LPH_NO_VIRTUALIZE` Passthrough (`_native_fns[nativeId]`, zero `loadstring`, zero wrapper)
+--  * 5-Way Polymorphic 32-Bit MBA Unmasking (`__UPV_BOR__`, `_band`, `_bxor`, `+`, `-`) with single-eval fetch
+--  * Per-Build Randomized `_vst` ARX/LCG Constants (`vst_mul`, `vst_inc`, `vst_shr`) + Relative Line-Delta (`_ln_base`)
+--  * Weak-Keyed Closure Registry `_reg_closures` (`__mode = "k"`) + max locals per scope strictly < 35.
 local Layout = require("prometheus.vm.layout")
 
 local Runtime = {}
 
 local baseBodies = {
-    -- Unified Read Cluster (`rd`: 6 ops, 100% AST-identical leaves)
+    -- Unified Read Cluster (`rd`: 7 ops, 100% AST-identical leaves)
     LOAD      = [==[_d_op = 1; _hm_op = _hmode[opcode]]==],
+    LOADI     = [==[_d_op = 1; _hm_op = _hmode[opcode]]==],
     GLOBAL    = [==[_d_op = 1; _hm_op = _hmode[opcode]]==],
     GETUP     = [==[_d_op = 1; _hm_op = _hmode[opcode]]==],
     GETTABLE  = [==[_d_op = 1; _hm_op = _hmode[opcode]]==],
@@ -78,6 +78,8 @@ local baseBodies = {
     -- Remaining low-level structural ops
     NIL       = [==[R[a] = nil]==],
     CLEAR     = [==[R[a] = nil]==],
+    CLEAR2    = [==[R[a], R[b] = nil, nil]==],
+    CLEAR3    = [==[R[a], R[b], R[c] = nil, nil, nil]==],
     CLEARS    = [==[
         z = _vst % 65536
         for x = 1, #a do
@@ -85,12 +87,13 @@ local baseBodies = {
         end
     ]==],
     VSTMIX    = [==[_vst = _bxor(_vst, a)]==],
-    CELL      = [==[x = R[b]; R[a] = { x }]==],
+    CELL      = [==[R[a] = { R[b] }]==],
     EXPAND    = [==[
         x = R[c]
         for y = 1, x[__COUNT_KEY__] do
             R[a][b + y - 1] = x[y]
         end
+        x = nil
     ]==],
     ARGS      = [==[
         z = _vst % 65536
@@ -108,22 +111,29 @@ local baseBodies = {
             end
         end
         R[a] = x
+        x, y = nil, nil
     ]==],
     TAKE      = [==[R[a] = R[b][c]]==],
     VARARG    = [==[R[a] = V]==],
     CLOSURE   = [==[
         x = P[__FIELD_children__][b]
-        z = x[0] and x[5] or x[__FIELD_captures__]
-        y = {}
-        for d = 1, #z do
-            local capture = z[d]
-            if capture[1] == 0 then
-                y[d] = R[capture[2]]
-            else
-                y[d] = U[capture[2]]
+        if x[0] == 2 and _native_fns then
+            R[a] = _native_fns[x[1]]
+            x = nil
+        else
+            z = x[0] and x[5] or x[__FIELD_captures__]
+            y = {}
+            for d = 1, #z do
+                local capture = z[d]
+                if capture[1] == 0 then
+                    y[d] = R[capture[2]]
+                else
+                    y[d] = U[capture[2]]
+                end
             end
+            R[a] = make(x, y, Env, P[__FIELD_children__], b)
+            x, y, z = nil, nil, nil
         end
-        R[a] = make(x, y, Env, P[__FIELD_children__], b)
     ]==],
     FORPREP   = [==[
         x = __UPV_TONUM__(R[a])
@@ -145,8 +155,25 @@ local baseBodies = {
             R[a] = R[b] >= R[c]
         end
     ]==],
+    FORLOOP   = [==[
+        x = R[a + 2]
+        y = R[a] + x
+        if x > 0 then
+            if y <= R[a + 1] then
+                R[a] = y
+                if b ~= 0 then R[b] = y end
+                pc = _bxor(c, _vst % 65536)
+                _vst = _bxor(_vst, d)
+            end
+        elseif x == x and y >= R[a + 1] then
+            R[a] = y
+            if b ~= 0 then R[b] = y end
+            pc = _bxor(c, _vst % 65536)
+            _vst = _bxor(_vst, d)
+        end
+    ]==],
 
-    -- 10 Fused super-instructions with rolling-state dual-challenge K(idx, _q1, _q2)
+    -- 16 Fused super-instructions with rolling-state dual-challenge K(idx, _q1, _q2)
     LOAD_GETTABLE = [==[
         __SET_Q_C__
         R[d] = K(c, _q1, _q2)
@@ -195,37 +222,96 @@ local baseBodies = {
         R[d] = K(c, _q1, _q2)
         R[a] = R[b] - R[d]
     ]==],
+    LOAD_MUL = [==[
+        __SET_Q_C__
+        R[d] = K(c, _q1, _q2)
+        R[a] = R[b] * R[d]
+    ]==],
+    LOAD_MOD = [==[
+        __SET_Q_C__
+        R[d] = K(c, _q1, _q2)
+        R[a] = R[b] % R[d]
+    ]==],
+    LOAD_ADD_CLR = [==[
+        __SET_Q_C__
+        R[a] = R[b] + K(c, _q1, _q2)
+        R[d] = nil
+    ]==],
+    LOAD_SUB_CLR = [==[
+        __SET_Q_C__
+        R[a] = R[b] - K(c, _q1, _q2)
+        R[d] = nil
+    ]==],
+    LOAD_MUL_CLR = [==[
+        __SET_Q_C__
+        R[a] = R[b] * K(c, _q1, _q2)
+        R[d] = nil
+    ]==],
+    LOAD_MOD_CLR = [==[
+        __SET_Q_C__
+        R[a] = R[b] % K(c, _q1, _q2)
+        R[d] = nil
+    ]==],
+    ADDI = [==[
+        R[d] = c
+        R[a] = R[b] + c
+    ]==],
+    SUBI = [==[
+        R[d] = c
+        R[a] = R[b] - c
+    ]==],
+    MULI = [==[
+        R[d] = c
+        R[a] = R[b] * c
+    ]==],
+    MODI = [==[
+        R[d] = c
+        R[a] = R[b] % c
+    ]==],
+    ADDI_CLR = [==[
+        R[a] = R[b] + c
+        R[d] = nil
+    ]==],
+    SUBI_CLR = [==[
+        R[a] = R[b] - c
+        R[d] = nil
+    ]==],
+    MULI_CLR = [==[
+        R[a] = R[b] * c
+        R[d] = nil
+    ]==],
+    MODI_CLR = [==[
+        R[a] = R[b] % c
+        R[d] = nil
+    ]==],
 }
 
--- Uniform operand fetch arities per cluster so leaves inside each cluster are 100% AST-identical!
 local operandCounts = {
     NIL = 1, CLEAR = 1, VARARG = 1, CLEARS = 1, VSTMIX = 1,
-    CELL = 2, CLOSURE = 2,
+    CLEAR2 = 2, CELL = 2, CLOSURE = 2,
     NOT = 2, NEG = 2, LEN = 2,
-    JMP = 3, JFALSE = 3, JTRUE = 3,
+    CLEAR3 = 3, JMP = 3, JFALSE = 3, JTRUE = 3,
     TAILCALL = 2, TAILCALL0 = 2, TAILCALL1 = 2, TAILCALL2 = 2, TAILCALL3 = 2,
-    LOAD = 3, GLOBAL = 3, GETUP = 3, GETTABLE = 3, GETCELL = 3, MOVE = 3,
+    LOAD = 3, LOADI = 3, GLOBAL = 3, GETUP = 3, GETTABLE = 3, GETCELL = 3, MOVE = 3,
     SETGLOBAL = 3, SETUP = 3, SETTABLE = 3, SETCELL = 3, TABLE = 3,
     RETURN = 3, RETURN0 = 3, RETURN1 = 3, RETURN2 = 3, RETURN3 = 3,
     ADD = 3, SUB = 3, MUL = 3, DIV = 3, IDIV = 3, MOD = 3, POW = 3, CONCAT = 3,
     LT = 3, LE = 3, GT = 3, GE = 3, EQ = 3, NE = 3,
     EXPAND = 3, ARGS = 3, TAKE = 3, FORPREP = 3, MOVE_CLEAR = 3,
-    FORCHECK = 4,
+    FORCHECK = 4, FORLOOP = 4,
     CALL = 4, CALL0 = 4, CALL1 = 4, CALL2 = 4, CALL3 = 4,
     LOAD_GETTABLE = 4, LOAD_SETTABLE = 4, LOAD_LOAD = 4, MOVE_MOVE = 4,
-    GETUP_LOAD = 4, GLOBAL_MOVE = 4, MOVE_ADD = 4, LOAD_ADD = 4, LOAD_SUB = 4,
+    GETUP_LOAD = 4, GLOBAL_MOVE = 4, MOVE_ADD = 4,
+    LOAD_ADD = 4, LOAD_SUB = 4, LOAD_MUL = 4, LOAD_MOD = 4,
+    LOAD_ADD_CLR = 4, LOAD_SUB_CLR = 4, LOAD_MUL_CLR = 4, LOAD_MOD_CLR = 4,
+    ADDI = 4, SUBI = 4, MULI = 4, MODI = 4,
+    ADDI_CLR = 4, SUBI_CLR = 4, MULI_CLR = 4, MODI_CLR = 4,
 }
 
--- Per-slot inline MBA unmasking spec:
---  * "pos"    : guaranteed non-negative integer (`((I[s] + _im) - 2 * _band(I[s], _im))`)
---  * "opt"    : optional non-negative integer or nil (`I[s] and ((I[s] + _im) - 2 * _band(I[s], _im))`)
---  * "numtbl" : non-negative integer or table (`__UPV_TYPE__(I[s]) == _tnum and ((I[s] + _im) - 2 * _band(I[s], _im)) or I[s]`)
---  * "signed" : signed integer (`>= 0` or `< 0`)
---  * "raw"    : unmasked table operand (`CLEARS`, `ARGS` slot 2)
--- Every member within each of the 9 clusters shares the exact same slot spec so cluster leaves stay 100% AST-identical!
 local slotSpecs = {
-    -- `rd` cluster (6 ops): identical {"pos", "pos", "opt"}
+    -- `rd` cluster (7 ops): identical {"pos", "pos", "opt"}
     LOAD      = {"pos", "pos", "opt"},
+    LOADI     = {"pos", "pos", "opt"},
     GLOBAL    = {"pos", "pos", "opt"},
     GETUP     = {"pos", "pos", "opt"},
     GETTABLE  = {"pos", "pos", "opt"},
@@ -291,6 +377,8 @@ local slotSpecs = {
     -- Structural & super-instructions
     NIL           = {"pos"},
     CLEAR         = {"pos"},
+    CLEAR2        = {"pos", "pos"},
+    CLEAR3        = {"pos", "pos", "pos"},
     CLEARS        = {"raw"},
     VSTMIX        = {"pos"},
     CELL          = {"pos", "pos"},
@@ -301,6 +389,7 @@ local slotSpecs = {
     CLOSURE       = {"pos", "pos"},
     FORPREP       = {"pos", "pos", "pos"},
     FORCHECK      = {"pos", "pos", "pos", "pos"},
+    FORLOOP       = {"pos", "pos", "pos", "pos"},
     LOAD_GETTABLE = {"pos", "pos", "pos", "pos"},
     LOAD_SETTABLE = {"pos", "pos", "pos", "pos"},
     LOAD_LOAD     = {"pos", "pos", "pos", "pos"},
@@ -311,9 +400,22 @@ local slotSpecs = {
     MOVE_ADD      = {"pos", "pos", "pos", "pos"},
     LOAD_ADD      = {"pos", "pos", "pos", "pos"},
     LOAD_SUB      = {"pos", "pos", "pos", "pos"},
+    LOAD_MUL      = {"pos", "pos", "pos", "pos"},
+    LOAD_MOD      = {"pos", "pos", "pos", "pos"},
+    LOAD_ADD_CLR  = {"pos", "pos", "pos", "pos"},
+    LOAD_SUB_CLR  = {"pos", "pos", "pos", "pos"},
+    LOAD_MUL_CLR  = {"pos", "pos", "pos", "pos"},
+    LOAD_MOD_CLR  = {"pos", "pos", "pos", "pos"},
+    ADDI          = {"pos", "pos", "pos", "pos"},
+    SUBI          = {"pos", "pos", "pos", "pos"},
+    MULI          = {"pos", "pos", "pos", "pos"},
+    MODI          = {"pos", "pos", "pos", "pos"},
+    ADDI_CLR      = {"pos", "pos", "pos", "pos"},
+    SUBI_CLR      = {"pos", "pos", "pos", "pos"},
+    MULI_CLR      = {"pos", "pos", "pos", "pos"},
+    MODI_CLR      = {"pos", "pos", "pos", "pos"},
 }
 
--- Realistic cluster-matched decoy templates (100% inline unmasked, zero dead `_c_*` helper functions)
 local decoyVariants = {
     { arity = 3, slots = {"pos", "pos", "pos"},              body = [==[R[a] = R[b] + R[c]]==] },
     { arity = 3, slots = {"pos", "pos", "pos"},              body = [==[R[a] = R[b] == R[c]]==] },
@@ -331,8 +433,8 @@ local decoyVariants = {
 
 local template = [=[
 return (function(prototypes, ...)
-local _root_p, _gk1, _gk2, _gk3, _gk4, _hsalt, _mat = prototypes[1], prototypes[2], prototypes[3], prototypes[4], prototypes[5], prototypes[6] or 0, prototypes[7]
-prototypes[1], prototypes[2], prototypes[3], prototypes[4], prototypes[5], prototypes[6], prototypes[7] = nil, nil, nil, nil, nil, nil, nil
+local _root_p, _gk1, _gk2, _gk3, _gk4, _hsalt, _mat, _ln_base, _native_fns = prototypes[1], prototypes[2], prototypes[3], prototypes[4], prototypes[5], prototypes[6] or 0, prototypes[7], prototypes[8] or 0, prototypes[9]
+prototypes[1], prototypes[2], prototypes[3], prototypes[4], prototypes[5], prototypes[6], prototypes[7], prototypes[8], prototypes[9] = nil, nil, nil, nil, nil, nil, nil, nil, nil
 
 __STANDALONE_BIT_HELPERS__
 local function pack(...)
@@ -364,13 +466,12 @@ __SBOX_AND_HMODE_INIT__
 
 local function loop(P, U, Env, R, V)
     local code, K, _pseed = P[__FIELD_code__], P[__FIELD_constants__], P[__FIELD_pseed__] or 0
-    local _ikey, _jkey = code[0] or 0, code[-1] or 0
+    __LOOP_LOCALS_INIT__
     local _ln_lp_m = __LOOP_LINE_EXPR__
     local pc, _dst, _vst, _d_op = 1, __ST_FETCH__, 0, 0
-    local I, opcode, a, b, c, d, x, y, z, _im, _hm_op, _q1, _q2
+    __LOOP_REG_LOCALS__
     while _dst ~= 0 do
         if _dst == __ST_FETCH__ then
-            I = code[pc]
             __FETCH_OPCODE__
             _d_op = 0
             if opcode <= __MID_SPLIT__ then
@@ -388,18 +489,13 @@ local function loop(P, U, Env, R, V)
             end
             if _d_op ~= 0 then
                 __CLUSTER_EXEC__
-                _d_op, _hm_op = 0, nil
-                x, y, z = nil, nil, nil
-                _dst = __ST_FETCH__
+                _d_op = 0
+            end
+            __FETCH_OPCODE__
+            if opcode <= __MID_SPLIT__ then
+                _dst = __ST_DISP_LO__
             else
-                x, y, z = nil, nil, nil
-                I = code[pc]
-                __FETCH_OPCODE__
-                if opcode <= __MID_SPLIT__ then
-                    _dst = __ST_DISP_LO__
-                else
-                    _dst = __ST_DISP_HI__
-                end
+                _dst = __ST_DISP_HI__
             end
         else
             _dst = 0
@@ -463,33 +559,104 @@ end)(__PROTOTYPES__, ...)
 
 local operandVars = { "a", "b", "c", "d" }
 
-local function formatOperandFetch(slots, arity, perm, hasMask)
+-- 5 distinct 100% IEEE-754 float64-exact 32-bit unsigned XOR MBA identities over `_im`
+local function formatMbaExpr(v, mbaId)
+    if mbaId == 1 then
+        return string.format("((%s + _im) - 2 * _band(%s, _im))", v, v)
+    elseif mbaId == 2 then
+        return string.format("(__UPV_BOR__(%s, _im) - _band(%s, _im))", v, v)
+    elseif mbaId == 3 then
+        return string.format("(2 * __UPV_BOR__(%s, _im) - (%s + _im))", v, v)
+    elseif mbaId == 4 then
+        return string.format("_bxor(%s, _im)", v)
+    else
+        return string.format("_bxor(__UPV_BOR__(%s, _im), _band(%s, _im))", v, v)
+    end
+end
+
+local function formatOperandFetch(slots, arity, perm, hasMask, useCbuf, mbaId)
     if arity == 0 then
         return nil
     end
-    local lhs, rhs = {}, {}
+    mbaId = mbaId or 1
+    if not hasMask then
+        local lhs, rhs = {}, {}
+        for idx = 1, arity do
+            lhs[idx] = operandVars[idx]
+            rhs[idx] = "I[" .. tostring(perm[idx]) .. "]"
+        end
+        return table.concat(lhs, ", ") .. " = " .. table.concat(rhs, ", ")
+    end
+
+    if useCbuf then
+        local lhs1, rhs1 = {}, {}
+        local lhs2, rhs2 = {}, {}
+        for idx = 1, arity do
+            local vname = operandVars[idx]
+            local slot = perm[idx]
+            local off = (slot - 1) * 4
+            local sh = 8 + (slot - 2) * 2
+            local kind = (slots and slots[idx]) or "opt"
+            lhs1[idx] = vname
+            if kind == "raw" then
+                rhs1[idx] = string.format("_arrs[pc - 1][%d]", slot)
+            else
+                rhs1[idx] = string.format("__UPV_BRU32__(_cbuf, _base + %d)", off)
+                local mba = formatMbaExpr(vname, mbaId)
+                lhs2[#lhs2 + 1] = vname
+                if kind == "pos" then
+                    rhs2[#rhs2 + 1] = mba
+                elseif kind == "opt" then
+                    rhs2[#rhs2 + 1] = string.format("(_band(_rshift(_w0, %d), 3) ~= 0 and %s or nil)", sh, mba)
+                elseif kind == "numtbl" then
+                    rhs2[#rhs2 + 1] = string.format("(_band(_rshift(_w0, %d), 3) == 3 and _arrs[pc - 1][%d] or %s)", sh, slot, mba)
+                elseif kind == "signed" then
+                    rhs2[#rhs2 + 1] = string.format("(_band(_rshift(_w0, %d), 3) == 2 and -%s or %s)", sh, mba, mba)
+                else
+                    rhs2[#rhs2 + 1] = mba
+                end
+            end
+        end
+        local line1 = table.concat(lhs1, ", ") .. " = " .. table.concat(rhs1, ", ")
+        if #lhs2 == 0 then
+            return line1
+        end
+        local line2 = table.concat(lhs2, ", ") .. " = " .. table.concat(rhs2, ", ")
+        return line1 .. "\n" .. line2
+    end
+
+    -- Masked Lua-table mode (`--target=lua51` with `opts ~= nil`): single table read per operand + 5-way MBA
+    local lhs1, rhs1 = {}, {}
+    local lhs2, rhs2 = {}, {}
     for idx = 1, arity do
         local vname = operandVars[idx]
-        local raw = "I[" .. tostring(perm[idx]) .. "]"
-        lhs[idx] = vname
-        if not hasMask then
-            rhs[idx] = raw
-        else
-            local kind = (slots and slots[idx]) or "opt"
+        local slot = perm[idx]
+        local kind = (slots and slots[idx]) or "opt"
+        lhs1[idx] = vname
+        rhs1[idx] = "I[" .. tostring(slot) .. "]"
+        if kind ~= "raw" then
+            local mba = formatMbaExpr(vname, mbaId)
+            lhs2[#lhs2 + 1] = vname
             if kind == "pos" then
-                rhs[idx] = string.format("((%s + _im) - 2 * _band(%s, _im))", raw, raw)
+                rhs2[#rhs2 + 1] = mba
             elseif kind == "opt" then
-                rhs[idx] = string.format("(%s and ((%s + _im) - 2 * _band(%s, _im)))", raw, raw, raw)
+                rhs2[#rhs2 + 1] = string.format("(%s and %s)", vname, mba)
             elseif kind == "numtbl" then
-                rhs[idx] = string.format("(__UPV_TYPE__(%s) == _tnum and ((%s + _im) - 2 * _band(%s, _im)) or %s)", raw, raw, raw, raw)
+                rhs2[#rhs2 + 1] = string.format("(__UPV_TYPE__(%s) == _tnum and %s or %s)", vname, mba, vname)
             elseif kind == "signed" then
-                rhs[idx] = string.format("(%s >= 0 and ((%s + _im) - 2 * _band(%s, _im)) or (-((-%s - 1 + _im) - 2 * _band(-%s - 1, _im))))", raw, raw, raw, raw, raw)
+                local negArg = "(-" .. vname .. " - 1)"
+                rhs2[#rhs2 + 1] = string.format("(%s >= 0 and %s or (-%s))", vname, mba, formatMbaExpr(negArg, mbaId))
             else
-                rhs[idx] = raw
+                rhs2[#rhs2 + 1] = mba
             end
         end
     end
-    return table.concat(lhs, ", ") .. " = " .. table.concat(rhs, ", ")
+    local line1 = table.concat(lhs1, ", ") .. " = " .. table.concat(rhs1, ", ")
+    if #lhs2 == 0 then
+        return line1
+    end
+    local line2 = table.concat(lhs2, ", ") .. " = " .. table.concat(rhs2, ", ")
+    return line1 .. "\n" .. line2
 end
 
 local function indent(source, prefix)
@@ -529,6 +696,7 @@ local function expandBodyMacros(rawBody, opts, isLuau)
 end
 
 local function buildSplitDispatchTrees(layout, opts, isLuau)
+    local useCbuf = (opts ~= nil and isLuau)
     local entries = {}
     for name, id in pairs(layout.opcodes) do
         local body = baseBodies[name]
@@ -550,7 +718,8 @@ local function buildSplitDispatchTrees(layout, opts, isLuau)
             or (layout.operandsById and layout.operandsById[id])
             or layout.operands
             or {2, 3, 4, 5}
-        local fetchLine = formatOperandFetch(slots, arity, perm, opts ~= nil)
+        local mbaId = (layout.opcodeMba and layout.opcodeMba[name]) or ((id % 5) + 1)
+        local fetchLine = formatOperandFetch(slots, arity, perm, opts ~= nil, useCbuf, mbaId)
         local fullBody = fetchLine and (fetchLine .. "\n" .. body) or body
 
         entries[#entries + 1] = { id = id, name = name, body = fullBody }
@@ -564,10 +733,12 @@ local function buildSplitDispatchTrees(layout, opts, isLuau)
 
     local function makeBogusClusterLeaf(seedId)
         local bogOp = (seedId % 3) + 1
+        local cname = (bogOp == 1 and "rd") or (bogOp == 2 and "wr") or "br"
         local bSlots = (bogOp == 2) and slotSpecs.SETUP or slotSpecs.MOVE
         local perms = layout.formatPerms
         local bPerm = (perms and perms[(seedId % #perms) + 1]) or layout.operands or {2, 3, 4, 5}
-        local bFetch = formatOperandFetch(bSlots, 3, bPerm, opts ~= nil)
+        local bMba = (layout.clusterMba and layout.clusterMba[cname]) or ((seedId % 5) + 1)
+        local bFetch = formatOperandFetch(bSlots, 3, bPerm, opts ~= nil, useCbuf, bMba)
         local bLine = "_d_op = " .. tostring(bogOp) .. "; _hm_op = _hmode[opcode]"
         return bFetch and (bFetch .. "\n" .. bLine) or bLine
     end
@@ -613,9 +784,10 @@ local function buildClusterExec(layout, opts, isLuau)
     local cbr = layout.clusters.br
     local ccl = layout.clusters.call
 
-    -- 1. Unified Read Cluster (`rd`: LOAD, GLOBAL, GETUP, GETTABLE, GETCELL, MOVE)
+    -- 1. Unified Read Cluster (`rd`: LOAD, LOADI, GLOBAL, GETUP, GETTABLE, GETCELL, MOVE)
     local rdItems = {
         { m = crd.LOAD,     expr = makeQAssign("b", opts) .. "; R[a] = K(b, _q1, _q2)" },
+        { m = crd.LOADI,    expr = "R[a] = b" },
         { m = crd.GLOBAL,   expr = makeQAssign("b", opts) .. "; R[a] = Env[K(b, _q1, _q2)]" },
         { m = crd.GETUP,    expr = "R[a] = U[b][1]" },
         { m = crd.GETTABLE, expr = "R[a] = R[b][R[c]]" },
@@ -660,8 +832,8 @@ if _hm_op == %d then
     pc = %s
     _vst = _bxor(_vst, b)
 else
-    x = R[a]; R[a] = nil
-    if (not not x) == (_hm_op == %d) then
+    z = not not R[a]; R[a] = nil
+    if z == (_hm_op == %d) then
         pc = %s
         _vst = _bxor(_vst, c)
     end
@@ -700,6 +872,7 @@ end]=], cbr.JMP, jmpDecodeA, cbr.JTRUE, jmpDecodeB)
             callLines[#callLines + 1] = "else " .. it.expr .. " end"
         end
     end
+    callLines[#callLines + 1] = "x, y = nil, nil"
 
     return "if _d_op == 1 then\n"
         .. indent(table.concat(rdLines, "\n"), "    ") .. "\n"
@@ -715,6 +888,7 @@ end
 function Runtime.build(layout, opts)
     layout = layout or Layout.new()
     local isLuau = opts and opts.is_luau or false
+    local useCbuf = (opts ~= nil and isLuau)
     local midSplit, treeLo, treeHi = buildSplitDispatchTrees(layout, opts, isLuau)
     local clusterExec = buildClusterExec(layout, opts, isLuau)
 
@@ -722,9 +896,16 @@ function Runtime.build(layout, opts)
     local stDispLo = (opts and opts.st_disp_lo) or 0x3C4D
     local stDispHi = (opts and opts.st_disp_hi) or 0x5E6F
 
+    local vstMul = (opts and opts.vst_mul) or 1664525
+    local vstInc = (opts and opts.vst_inc) or 1013904223
+    local vstShr = (opts and opts.vst_shr) or 13
+    local vstStepExpr = string.format("_bxor((_vst * %.0f + %.0f) %% 4294967296, _rshift(_vst, %d))", vstMul, vstInc, vstShr)
+
     local standaloneBitHelpers
     local regClosuresInit
     local sboxAndHmodeInit
+    local loopLocalsInit
+    local loopRegLocals
     local fetchOpcode
     local loopLineExpr
     local vstLoStep, vstHiStep
@@ -769,13 +950,12 @@ function Runtime.build(layout, opts)
             encPairs[#encPairs + 1] = string.format("[%d] = %d", id, opts.hm_enc[id])
         end
         local hmEncLiteral = "{ " .. table.concat(encPairs, ", ") .. " }"
-        local lnDef = isLuau and "0" or "1"
 
         sboxAndHmodeInit = string.format([=[
 local _op_perm, _hmode = {}, {}
 do
     local _hm_enc = %s
-    local _ln_inv = (__UPV_DINFO__ and __UPV_DINFO__(_invoke_hid, _l_str)) or %s
+    local _ln_inv = (((__UPV_DINFO__ and __UPV_DINFO__(_invoke_hid, _l_str)) or _ln_base) - _ln_base) %% 65536
     local _ps = _bxor((_gk1() + _ln_inv * %d) %% 4294967296, _bxor(_gk2(), (_gk3() * %d + _gk4()) %% 4294967296))
     if _ps == 0 then _ps = %d end
     for _i = 0, 255 do _op_perm[_i] = _i end
@@ -802,23 +982,34 @@ do
         _hmode[_k] = _ev and _bxor(_ev, _ps %% 256) or (_ps %% 256)
     end
 end]=],
-            hmEncLiteral, lnDef,
+            hmEncLiteral,
             opts.inv_lmul, opts.perm_m1, opts.perm_nz,
             opts.psh1, opts.psh2, opts.psh3, opts.plcg_m, opts.plcg_c,
             opts.psh1, opts.psh2, opts.psh3, opts.plcg_m, opts.plcg_c,
             opts.plcg_m, opts.plcg_c
         )
 
-        fetchOpcode = string.format(
-            "_im = _bxor(_ikey, (pc * %d) %% 65536); pc = pc + 1; opcode = _op_perm[_bxor(I[1], _im %% 256)]",
-            opts.pc_mul
-        )
+        if useCbuf then
+            loopLocalsInit = "local _cbuf, _arrs, _ikey, _jkey = code[1], code[2], code[0] or 0, code[-1] or 0"
+            loopRegLocals = "local _base, _w0, opcode, a, b, c, d, x, y, z, _im, _hm_op, _q1, _q2"
+            fetchOpcode = string.format(
+                "_base = (pc - 1) * 20; _im = _bxor(_ikey, (pc * %d) %% 65536); _w0 = __UPV_BRU32__(_cbuf, _base); pc = pc + 1; opcode = _op_perm[_bxor(_w0 %% 256, _im %% 256)]",
+                opts.pc_mul
+            )
+        else
+            loopLocalsInit = "local _ikey, _jkey = code[0] or 0, code[-1] or 0"
+            loopRegLocals = "local I, opcode, a, b, c, d, x, y, z, _im, _hm_op, _q1, _q2"
+            fetchOpcode = string.format(
+                "I = code[pc]; _im = _bxor(_ikey, (pc * %d) %% 65536); pc = pc + 1; opcode = _op_perm[_bxor(I[1], _im %% 256)]",
+                opts.pc_mul
+            )
+        end
         loopLineExpr = string.format(
-            "((__UPV_DINFO__ and __UPV_DINFO__(loop, _l_str)) or %s) * %d",
-            lnDef, opts.q_ml
+            "((((__UPV_DINFO__ and __UPV_DINFO__(loop, _l_str)) or _ln_base) - _ln_base) %% 65536) * %d",
+            opts.q_ml
         )
-        vstLoStep = "_bxor((_vst * 1664525 + 1013904223) % 4294967296, _rshift(_vst, 13))"
-        vstHiStep = "_bxor((_vst * 1664525 + 1013904223) % 4294967296, _rshift(_vst, 13))"
+        vstLoStep = vstStepExpr
+        vstHiStep = vstStepExpr
     else
         standaloneBitHelpers = [=[
 local _bxor = (bit32 and bit32.bxor) or function(u, v)
@@ -845,15 +1036,19 @@ end]=]
         end
         sboxAndHmodeInit = "local _op_perm, _hmode = {}, { " .. table.concat(plainPairs, ", ") .. " }\n"
             .. "for _i = 0, 255 do _op_perm[_i] = _i end"
-        fetchOpcode = "pc = pc + 1; opcode = _op_perm[I[1]]"
+        loopLocalsInit = "local _ikey, _jkey = code[0] or 0, code[-1] or 0"
+        loopRegLocals = "local I, opcode, a, b, c, d, x, y, z, _im, _hm_op, _q1, _q2"
+        fetchOpcode = "I = code[pc]; pc = pc + 1; opcode = _op_perm[I[1]]"
         loopLineExpr = "0"
-        vstLoStep = "_bxor((_vst * 1664525 + 1013904223) % 4294967296, _rshift(_vst, 13))"
-        vstHiStep = "_bxor((_vst * 1664525 + 1013904223) % 4294967296, _rshift(_vst, 13))"
+        vstLoStep = vstStepExpr
+        vstHiStep = vstStepExpr
     end
 
     local source = template:gsub("__STANDALONE_BIT_HELPERS__", function() return standaloneBitHelpers end)
     source = source:gsub("__REG_CLOSURES_INIT__", function() return regClosuresInit end)
     source = source:gsub("__SBOX_AND_HMODE_INIT__", function() return sboxAndHmodeInit end)
+    source = source:gsub("__LOOP_LOCALS_INIT__", function() return loopLocalsInit end)
+    source = source:gsub("__LOOP_REG_LOCALS__", function() return loopRegLocals end)
     source = source:gsub("__LOOP_LINE_EXPR__", function() return loopLineExpr end)
     source = source:gsub("__FETCH_OPCODE__", function() return fetchOpcode end)
     source = source:gsub("__MID_SPLIT__", function() return tostring(midSplit) end)

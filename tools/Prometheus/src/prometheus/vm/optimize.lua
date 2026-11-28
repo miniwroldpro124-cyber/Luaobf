@@ -11,13 +11,13 @@ local function copy(ins)
 end
 local function isUnary(op) return op == 'NOT' or op == 'NEG' or op == 'LEN' end
 local function isBinary(op)
-    return op == 'ADD' or op == 'SUB' or op == 'MUL' or op == 'DIV'
+    return op == 'ADD' or op == 'SUB' or op == 'MUL' or op == 'DIV' or op == 'IDIV'
         or op == 'MOD' or op == 'POW' or op == 'CONCAT' or op == 'LT'
         or op == 'LE' or op == 'GT' or op == 'GE' or op == 'EQ' or op == 'NE'
 end
 local function producer(ins)
     local op = name(ins)
-    if op == 'LOAD' or op == 'NIL' or op == 'GLOBAL' or op == 'GETUP'
+    if op == 'LOAD' or op == 'LOADI' or op == 'NIL' or op == 'GLOBAL' or op == 'GETUP'
         or op == 'GETCELL' or op == 'GETTABLE' or op == 'NOT' or op == 'NEG'
         or op == 'LEN' or isBinary(op) then return ins[2] end
     if op == 'CALL' or op == 'CALL0' or op == 'CALL1' or op == 'CALL2' or op == 'CALL3' then
@@ -34,6 +34,8 @@ end
 local function updateNil(state, ins)
     local op = name(ins)
     if op == 'CLEAR' then state[ins[2]] = true; return end
+    if op == 'CLEAR2' then state[ins[2]], state[ins[3]] = true, true; return end
+    if op == 'CLEAR3' then state[ins[2]], state[ins[3]], state[ins[4]] = true, true, true; return end
     if op == 'CLEARS' then
         for _, reg in ipairs(ins[2] or {}) do state[reg] = true end
         return
@@ -46,8 +48,13 @@ local function updateNil(state, ins)
     if op == 'JTRUE' or op == 'JFALSE' then state[ins[2]] = true; return end
     if op == 'FORPREP' then state[ins[2]], state[ins[3]], state[ins[4]] = nil, nil, nil; return end
     if op == 'FORCHECK' then state[ins[2]] = nil; return end
+    if op == 'FORLOOP' then
+        state[ins[2]] = nil
+        if ins[3] and ins[3] ~= 0 then state[ins[3]] = nil end
+        return
+    end
     if op == 'EXPAND' then return end -- Writes table fields, not VM registers.
-    local writes = op == 'LOAD' or op == 'NIL' or op == 'MOVE' or op == 'CELL'
+    local writes = op == 'LOAD' or op == 'LOADI' or op == 'NIL' or op == 'MOVE' or op == 'CELL'
         or op == 'GETCELL' or op == 'GETUP' or op == 'GLOBAL' or op == 'GETTABLE'
         or op == 'TABLE' or op == 'ARGS' or op == 'TAKE' or op == 'VARARG'
         or op == 'CLOSURE' or isUnary(op) or isBinary(op)
@@ -71,7 +78,8 @@ local function initialNil(proto, first)
         for _, instruction in ipairs(proto.code) do
             local op = name(instruction)
             if (op == 'JMP' and instruction[2] == 1)
-                or ((op == 'JTRUE' or op == 'JFALSE') and instruction[3] == 1) then
+                or ((op == 'JTRUE' or op == 'JFALSE') and instruction[3] == 1)
+                or (op == 'FORLOOP' and instruction[4] == 1) then
                 return state
             end
         end
@@ -80,6 +88,7 @@ local function initialNil(proto, first)
     end
     return state
 end
+
 local function rewriteBlock(block, proto)
     local result, state, i = {}, initialNil(proto, block[1].pc), 1
     local function emit(item)
@@ -129,7 +138,7 @@ local function rewriteBlock(block, proto)
             if temp ~= source and state[temp] then
                 while consumer <= #block do
                     local pure = name(block[consumer].ins)
-                    if pure ~= 'LOAD' and pure ~= 'NIL' then break end
+                    if pure ~= 'LOAD' and pure ~= 'LOADI' and pure ~= 'NIL' then break end
                     local written = block[consumer].ins[2]
                     if written == temp or written == source then break end
                     consumer = consumer + 1
@@ -178,8 +187,21 @@ local function compactBlock(block, proto, output)
     local state = initialNil(proto, block[1].pc)
     local pending = {}
     local function flush()
-        if #pending > 0 then
-            if #pending > 1 and opcodes.CLEARS then
+        local n = #pending
+        if n > 0 then
+            if n == 1 then
+                output[#output + 1] = {ins = pending[1].ins, pcs = {pending[1].pc}}
+            elseif n == 2 and opcodes.CLEAR2 then
+                output[#output + 1] = {
+                    ins = {opcodes.CLEAR2, pending[1].ins[2], pending[2].ins[2]},
+                    pcs = {pending[1].pc, pending[2].pc},
+                }
+            elseif n == 3 and opcodes.CLEAR3 then
+                output[#output + 1] = {
+                    ins = {opcodes.CLEAR3, pending[1].ins[2], pending[2].ins[2], pending[3].ins[2]},
+                    pcs = {pending[1].pc, pending[2].pc, pending[3].pc},
+                }
+            elseif opcodes.CLEARS then
                 local regs, pcs = {}, {}
                 for _, item in ipairs(pending) do regs[#regs + 1] = item.ins[2]; pcs[#pcs + 1] = item.pc end
                 output[#output + 1] = {ins = {opcodes.CLEARS, regs}, pcs = pcs}
@@ -213,6 +235,8 @@ local function optimizeCode(proto)
             leaders[pc + 1] = true; leaders[ins[2]] = true
         elseif op == 'JTRUE' or op == 'JFALSE' then
             leaders[pc + 1] = true; leaders[ins[3]] = true
+        elseif op == 'FORLOOP' then
+            leaders[pc + 1] = true; leaders[ins[4]] = true
         elseif terminal(op) then leaders[pc + 1] = true end
     end
     local starts = {}
@@ -239,7 +263,8 @@ local function optimizeCode(proto)
     for _, entry in ipairs(output) do
         local ins, op = entry.ins, name(entry.ins)
         if op == 'JMP' then ins[2] = oldToNew[ins[2]]
-        elseif op == 'JTRUE' or op == 'JFALSE' then ins[3] = oldToNew[ins[3]] end
+        elseif op == 'JTRUE' or op == 'JFALSE' then ins[3] = oldToNew[ins[3]]
+        elseif op == 'FORLOOP' then ins[4] = oldToNew[ins[4]] end
     end
     local compact = {}
     for _, entry in ipairs(output) do compact[#compact + 1] = entry.ins end

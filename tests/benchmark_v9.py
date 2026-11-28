@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Luaobf v9.0 — Standalone Hot-Loop Throughput & 10,000-Closure Weak-Table GC Benchmark
-=====================================================================================
+Luaobf v10.0 — Standalone Hot-Loop Throughput, Native LPH_NO_VIRTUALIZE & GC Benchmark
+======================================================================================
 """
 
 from __future__ import annotations
@@ -59,7 +59,15 @@ def main() -> int:
         return acc
     end)
 
-    return { arith = bench_arith, tbl = bench_table, calls = bench_calls, jit = bench_jit }
+    local bench_native = LPH_NO_VIRTUALIZE(function(n)
+        local acc = 17
+        for i = 1, n do
+            acc = (acc + i * 3 - (i % 7)) % 1000003
+        end
+        return acc
+    end)
+
+    return { arith = bench_arith, tbl = bench_table, calls = bench_calls, jit = bench_jit, native = bench_native }
     """
     obf_hot = obf.compile_polymorphic_vm(hot_src, "hot.lua", bridge, file_seed=9091, target="luau")
     _, max_loc = bridge.verify_luau_syntax(obf_hot, "hot.lua")
@@ -68,12 +76,18 @@ def main() -> int:
     rt = obf.lua51.LuaRuntime(unpack_returned_tuples=True)
     install_fn = rt.eval(f"(function()\n{obf.TEST_LUAU_ENV_LUA}\nreturn _install_luau_test_env\nend)()")
     install_fn(None, None)
-    rt.execute("LPH_JIT_MAX = function(f) return f end")
+    rt.execute("LPH_JIT_MAX = function(f) return f end; LPH_NO_VIRTUALIZE = function(f) return f end")
     clean_tbl = rt.eval(f"assert(loadstring({hot_src!r}, '=clean'))")()
     obf_tbl = rt.eval(f"assert(loadstring({obf_hot!r}, '=obf'))")()
 
-    print("=== Luaobf v9.0 Hot-Loop Throughput ===")
-    for name, iters, ops_per_iter in (("arith", 15000, 7), ("tbl", 12000, 9), ("calls", 8000, 8), ("jit", 15000, 7)):
+    print("=== Luaobf v10.0 Hot-Loop & Native LPH_NO_VIRTUALIZE Throughput ===")
+    for name, iters, ops_per_iter in (
+        ("arith", 15000, 7),
+        ("tbl", 12000, 9),
+        ("calls", 8000, 8),
+        ("jit", 15000, 7),
+        ("native", 200000, 7),
+    ):
         exp = clean_tbl[name](iters)
         obf_tbl[name](8)
         s = time.perf_counter()
@@ -81,7 +95,7 @@ def main() -> int:
         dt = max(1e-6, time.perf_counter() - s)
         assert got == exp, f"Mismatch in {name}: {got} != {exp}"
         ops_sec = int((iters * ops_per_iter) / dt)
-        print(f"  {name:8s}: {ops_sec:9,d} ops/sec ({iters:,d} iters in {dt * 1000:.1f} ms)")
+        print(f"  {name:8s}: {ops_sec:11,d} ops/sec ({iters:,d} iters in {dt * 1000:.2f} ms)")
 
     gc_src = r"""
     return function(n)
@@ -112,7 +126,7 @@ def main() -> int:
     )(obf_gc)
     ok_gc, kb0, kb1, kb2, delta_kb = gc_res
     assert ok_gc is True and abs(float(delta_kb)) < 96.0, f"Closure GC leak: delta={delta_kb:.2f} KiB"
-    print("=== Luaobf v9.0 Weak `_reg_closures` GC Retention (2 x 5,000 Transient Closures) ===")
+    print("=== Luaobf v10.0 Weak `_reg_closures` GC Retention (2 x 5,000 Transient Closures) ===")
     print(f"  heap_before={kb0:.1f} KiB -> wave1_gc={kb1:.1f} KiB -> wave2_gc={kb2:.1f} KiB (delta={delta_kb:+.2f} KiB)")
     print(f"[PASS] Benchmark suite completed in {time.time() - t0:.2f}s.")
     return 0

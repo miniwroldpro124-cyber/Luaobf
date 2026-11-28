@@ -1,34 +1,31 @@
 #!/usr/bin/env python3
 """
-Luaobf v9.0 — Polymorphic Luau / Lua 5.1 Dual-VM Obfuscator & Module Bundler
+Luaobf v10.0 — Polymorphic Luau / Lua 5.1 Dual-VM Obfuscator & Module Bundler
 =============================================================================
 Architecture highlights:
-  1. Stage-1 Outer VM & 128-Bit Anti-Tamper Sponge:
+  1. Stage-1 Outer VM, 128-Bit Anti-Tamper Sponge & Fermat Opaque Predicates:
      - 4-word (128-bit) IEEE-754-exact ARX sponge `(K0, K1, K2, K3)` with Miyaguchi-Preneel
        feedforward (`K_i = S_i ^ IV_i`), positive behavioral C-primitive test vectors,
-       `debug.info` C-closure / stack / arity verification, metatable lock canaries,
-       and whitened binary header (`inner_len ^ K2`, `s1_count ^ K3`, `s2_len ^ K1`).
-     - 128-bit ARX + Ciphertext-Feedback (CFB) stream cipher over 4-byte blocks and
-       PRNG-permuted Base85 payload slices with randomized 85-character alphabets.
-     - Flattened Stage-1 bytecode VM with algebraic opaque-predicate decoy states and
-       full 4-word `(w1, w2, w3, w4)` Stage-2 key derivation + FNV/ARX slice MACs.
-  2. Stage-2 Prometheus Vmify CFG-Scrambled Register VM:
-     - Selective 3-tier basic-block CFG permutation + number-theoretic opaque predicates.
-     - Non-linear ARX per-basic-block rolling `_vst` (`(vst * 1664525 + 1013904223) ^ (vst >> 13)`)
-       with join-only `VSTMIX` / jump-target edge convergence and `_vst`-encrypted `tag==3` arrays.
-     - Per-prototype 128-bit ARX stream cipher over `root` and every lazy `_rproto` child slice,
-       IEEE-754 binary64 float packing (zero ASCII `tonumber` oracle), 7-bit ARX integer masks,
-       precomputed 16-bit one-way `_ktbl` constant tags, and `t_ref` split-string deduplication.
-     - Dense `0..255` encrypted `_hm_enc`, 9 unified AST-identical handler clusters, 10 hot-loop
-       super-instructions, 100% inline MBA operand unmasking (`max_scope_locals < 35`), and
-       weak-keyed `_reg_closures` (`__mode = "k"`) for flat heap memory across long sessions.
-     - Built-in `LPH_NO_VIRTUALIZE`, `LPH_JIT`, `LPH_JIT_MAX`, and `LPH_OBFUSCATED` macro support.
-  3. Optional Roblox Universe + Fault-Tolerant k-of-n Quorum DOM + Ephemeral CF Worker Lock:
-     - Configurable `k-of-n` Shamir/Lagrange threshold secret recovery over
-       `F_67108859 x F_67108837 x F_67108819` (~78-bit) with `GameId`-keyed ARX-encrypted
-       DOM anchor names + 4-prime (~100-bit) `(G1..G4)` polynomial lock.
-     - Optional per-run 32-bit client nonce + executor HWID 4-round nonlinear Feistel
-       challenge-response paired with `cf_key_worker.js` (anti-HTTP-replay + rate limiting).
+       `debug.info` C-closure / stack / arity & relative line-delta verification, metatable
+       lock canaries, and whitened binary header (`inner_len ^ K2`, `s1_count ^ K3`, `s2_len ^ K1`).
+     - Non-trivial Fermat's Little Theorem modular-exponentiation opaque predicates
+       (`pow_mod(x, p - 1, p) == 1` over per-build primes `p in 40009..65521`) coupled with
+       live runtime metatable/`pcall`/`gsub` behavioral invariants and live-cyclic CFF decoys.
+  2. Stage-2 Packed 20-Byte `buffer` Register VM & True Native `LPH_NO_VIRTUALIZE`:
+     - Unpacks Stage-2 bytecode directly into a flat 20-byte-per-PC Luau `buffer` (`_cbuf`,
+       zero `{op, a, b, c}` instruction table allocations) with rotated `FORLOOP`, 24 hot-loop
+       super-instructions, single-turn cluster dispatch, and 5-way polymorphic MBA (`bit32.bor`).
+     - Compiles `LPH_NO_VIRTUALIZE(function(...) ... end)` closures into direct native Luau
+       functions (`_native_fns`, zero `loadstring`, ~175M ops/sec) while keeping `LPH_JIT`,
+       `LPH_JIT_MAX`, and `LPH_OBFUSCATED` support and weak-keyed `_reg_closures` GC.
+  3. Zero-String ARX-128 Preimage Quorum DOM Lock & 256-Bit Ephemeral Diffie-Hellman Worker:
+     - Replaces `GameId`-decryptable anchor names and recursive `FindFirstChild(..., true)` with
+       bounded shallow container `GetChildren()` (`depth = 1..3`, `Folder` / `ModuleScript` /
+       `Configuration`), matching 32-bit one-way ARX-128 preimage tags `h0` and unmasking
+       `k-of-n` Shamir shares via unexposed `(h1, h2, h3)` words + optional `--game-props`.
+     - Upgrades `cf_key_worker.js` + `--remote-key-url` to 256-bit Ephemeral Diffie-Hellman
+       over Safe Prime `P_DH = 2^256 - 36113` (`G_DH = 2`), server-held `MASTER_SECRET` KDF,
+       ARX-128 Encrypt-then-MAC, and Cloudflare Durable Object / KV anti-replay.
 """
 
 from __future__ import annotations
@@ -42,7 +39,7 @@ import struct
 import sys
 import time
 import urllib.parse
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from lupa import lua51
 
@@ -58,6 +55,12 @@ PROMETHEUS_DIRS = [
 STATIC_CONST_ARITH_RE = re.compile(r"\(-?\d+[\+\-%]-?\d+\)")
 FORBIDDEN_MAGIC_NUMS = {23575, 3257, 3008093, 8314969, 5441028}
 MAX_MONOLITH_BYTES = int(1.75 * 1024 * 1024)
+
+# Verified 256-Bit Safe Prime (`P_DH = 2*Q_DH + 1`, `G_DH = 2` generates prime-order subgroup `Q_DH`)
+DH_C = 36113
+P_DH = (1 << 256) - DH_C
+Q_DH = (P_DH - 1) >> 1
+G_DH = 2
 
 # Four largest 26-bit primes (< 2^26, P_i^2 < 2^53 IEEE-754 exact; ~100-bit combined field security)
 PRIME_P = 67108859
@@ -133,6 +136,7 @@ PROBE_SYMBOLS = [
     "RbxAnalyticsService",  # 47
     "GetClientId",          # 48
     "tostring",             # 49
+    "GetChildren",          # 50
 ]
 
 
@@ -141,6 +145,29 @@ def _shash24(s: str) -> int:
     for b in s.encode("utf-8"):
         h = (h * 33 + b) % 16777216
     return h
+
+
+CLS_FOLDER_H24 = _shash24("Folder")
+CLS_MODSCR_H24 = _shash24("ModuleScript")
+CLS_CONFIG_H24 = _shash24("Configuration")
+
+
+def _is_prime_small(n: int) -> bool:
+    if n < 2 or n % 2 == 0:
+        return n == 2
+    d = 3
+    while d * d <= n:
+        if n % d == 0:
+            return False
+        d += 2
+    return True
+
+
+def _pick_prime_16(rng: random.Random, lo: int = 40009, hi: int = 65521, exclude: Set[int] = frozenset()) -> int:
+    while True:
+        cand = rng.randrange(lo | 1, hi + 1, 2)
+        if cand not in exclude and cand not in FORBIDDEN_MAGIC_NUMS and _is_prime_small(cand):
+            return cand
 
 
 def compute_expected_rb_sig() -> int:
@@ -253,38 +280,57 @@ def compute_payload_mac32(
 
 
 # =============================================================================
-# Shamir / Lagrange k-of-n Quorum DOM Secret Sharing & Encrypted Anchor Blobs
+# Zero-String One-Way ARX-128 Preimage Quorum DOM Shares & Property Binding
 # =============================================================================
-def encrypt_game_dom_blob(
-    entries: Sequence[Tuple[str, str]],
+DomEntrySpec = Union[Tuple[str, str], Tuple[str, str, str]]
+
+
+def _normalize_dom_entries(entries: Sequence[DomEntrySpec]) -> List[Tuple[str, str, str]]:
+    out: List[Tuple[str, str, str]] = []
+    for item in entries:
+        if len(item) == 2:
+            rtag, nm = item[0], item[1]
+            cls_nm = "Folder"
+        elif len(item) == 3:
+            rtag, cls_nm, nm = item[0], item[1], item[2]
+        else:
+            raise ValueError(f"Invalid DOM entry tuple: {item!r}")
+        out.append(("W" if rtag.lower().startswith("w") else "R", cls_nm, nm))
+    return out
+
+
+def compute_dom_preimage_arx128(
     gid: int,
+    root_id: int,
+    cls_name: str,
+    node_name: str,
     rb_sig: int,
-    sponge_mix: int,
+    dom_salt: int,
     mul_a: int,
     mul_b: int,
-) -> Tuple[List[int], int]:
+) -> Tuple[int, int, int, int]:
     """
-    Encrypts `(root_tag, child_name)` descriptors (`"R:<name>"` for ReplicatedStorage,
-    `"W:<name>"` for Workspace) under a 128-bit ARX stream keyed by `(53-bit GameId, rb_sig, sponge_mix)`.
+    2-round 128-bit Miyaguchi-Preneel ARX one-way preimage hash over `(GameId, root_id, ClassName, Name, rb_sig)`.
+    `depth` is intentionally omitted so renaming a parent container (`Core` -> `Core_v2`) leaves child
+    preimage hashes `(h0, h1, h2, h3)` invariant at depths 1..3. Only `h0` is stored as a match tag;
+    `(h1, h2, h3)` unmask the Shamir shares and CANNOT be derived offline from `h0` + `GameId`.
     """
-    tokens = [(("W:" if root.lower().startswith("w") else "R:") + nm) for root, nm in entries]
-    raw = ("\0".join(tokens) + "\0").encode("utf-8")
     glo = gid % 67108864
     ghi = (gid // 67108864) % 134217728
-    s0, s1, s2, s3 = arx128_step(glo, ghi, rb_sig, sponge_mix, 0x9E3779B9, mul_a, mul_b)
-    s0, s1, s2, s3 = arx128_step(s0, s1, s2, s3, glo ^ ghi, mul_a, mul_b)
-    enc: List[int] = []
-    mac = 5381
-    ks_buf: List[int] = []
-    for b in raw:
-        if not ks_buf:
-            s0, s1, s2, s3 = arx128_step(s0, s1, s2, s3, len(enc) + 1, mul_a, mul_b)
-            z = (((s0 + s2) % 4294967296) ^ s1 ^ (s3 >> 9)) & 0xFFFFFFFF
-            ks_buf = [z & 0xFF, (z >> 8) & 0xFF, (z >> 16) & 0xFF, (z >> 24) & 0xFF]
-        kb = ks_buf.pop(0)
-        enc.append((b ^ kb) & 0xFF)
-        mac = (mac * 33 + b) % 4294967296
-    return enc, mac
+    hc = _shash24(cls_name)
+    hn = _shash24(node_name)
+    i0 = (glo + (root_id & 0xFFFFFFFF)) % 4294967296
+    i1 = (ghi * 65537 + hc) % 4294967296
+    i2 = (hn * 257 + (hc % 251)) % 4294967296
+    i3 = rb_sig & 0xFFFFFFFF
+    a0, a1, a2, a3 = arx128_step(i0, i1, i2, i3, (hn ^ (dom_salt & 0xFFFFFFFF)) & 0xFFFFFFFF, mul_a, mul_b)
+    a0, a1, a2, a3 = arx128_step(a0, a1, a2, a3, (glo ^ ghi ^ (root_id & 0xFFFFFFFF)) & 0xFFFFFFFF, mul_a, mul_b)
+    return (
+        (a0 ^ i0) & 0xFFFFFFFF,
+        (a1 ^ i1) & 0xFFFFFFFF,
+        (a2 ^ i2) & 0xFFFFFFFF,
+        (a3 ^ i3) & 0xFFFFFFFF,
+    )
 
 
 def lagrange_interpolate_zero_fp(
@@ -309,6 +355,89 @@ def lagrange_interpolate_zero_fp(
         term = (((ys[j] % prime) * num) % prime * inv_den) % prime
         total = (total + term) % prime
     return total
+
+
+def generate_preimage_quorum_dom_shares(
+    secrets_3: Sequence[int],
+    entries: Sequence[DomEntrySpec],
+    threshold: int,
+    gid: int,
+    dom_r_id: int,
+    dom_w_id: int,
+    rb_sig: int,
+    dom_salt: int,
+    dom_arx1: int,
+    dom_arx2: int,
+    forbidden_3: Sequence[int] = (0, 0, 0),
+    rng: Optional[random.Random] = None,
+) -> Tuple[List[int], List[List[int]]]:
+    r = rng or random.Random()
+    norm_entries = _normalize_dom_entries(entries)
+    n = len(norm_entries)
+    if not (2 <= threshold <= n):
+        raise ValueError(f"Invalid quorum threshold {threshold} for n={n} (require 2 <= k <= n)")
+
+    tags_h0: List[int] = []
+    masks_by_prime: List[List[int]] = [[], [], []]
+    for rtag, cls_nm, nm in norm_entries:
+        rid = dom_w_id if rtag == "W" else dom_r_id
+        h0, h1, h2, h3 = compute_dom_preimage_arx128(
+            gid=gid,
+            root_id=rid,
+            cls_name=cls_nm,
+            node_name=nm,
+            rb_sig=rb_sig,
+            dom_salt=dom_salt,
+            mul_a=dom_arx1,
+            mul_b=dom_arx2,
+        )
+        tags_h0.append(h0)
+        masks_by_prime[0].append(h1 % PRIME_P)
+        masks_by_prime[1].append(h2 % PRIME_P2)
+        masks_by_prime[2].append(h3 % PRIME_P3)
+
+    if len(set(tags_h0)) != n:
+        raise ValueError("Anchor h0 tag collision; regenerate dom_salt")
+
+    primes_3 = (PRIME_P, PRIME_P2, PRIME_P3)
+    masked_shares_3: List[List[int]] = []
+    for m_idx, pr in enumerate(primes_3):
+        sec = secrets_3[m_idx] % pr
+        forb = {0, sec, forbidden_3[m_idx] % pr}
+        while True:
+            coeffs = [sec] + [r.randint(1, pr - 1) for _ in range(threshold - 1)]
+            ys_raw = []
+            for x in range(1, n + 1):
+                val = 0
+                xp = 1
+                for c in coeffs:
+                    val = (val + c * xp) % pr
+                    xp = (xp * x) % pr
+                ys_raw.append(val)
+
+            bad_sub = False
+            for sz in range(1, threshold):
+                for comb in itertools.combinations(range(n), sz):
+                    sub_x = [i + 1 for i in comb]
+                    sub_y = [ys_raw[i] for i in comb]
+                    if lagrange_interpolate_zero_fp(sub_x, sub_y, pr) in forb:
+                        bad_sub = True
+                        break
+                if bad_sub:
+                    break
+            if bad_sub:
+                continue
+
+            for sz in range(threshold, n + 1):
+                for comb in itertools.combinations(range(n), sz):
+                    sub_x = [i + 1 for i in comb]
+                    sub_y = [ys_raw[i] for i in comb]
+                    assert lagrange_interpolate_zero_fp(sub_x, sub_y, pr) == sec
+
+            masked_shares_3.append([(ys_raw[i] - masks_by_prime[m_idx][i]) % pr for i in range(n)])
+            break
+
+    return tags_h0, masked_shares_3
 
 
 def generate_quorum_dom_shares(
@@ -365,6 +494,58 @@ def generate_quorum_dom_shares(
         return [(ys_raw[i] - masks[i]) % prime for i in range(n)]
 
 
+def parse_game_props_arg(spec: str) -> List[Tuple[str, List[str], str]]:
+    """
+    Parses comma-separated external live property bindings:
+      `game.CreatorId=123456,ws.MapVersion.Value=42,rs.BuildTag.Value=live`
+    """
+    out: List[Tuple[str, List[str], str]] = []
+    if not spec:
+        return out
+    for raw_item in spec.split(","):
+        item = raw_item.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(f"Invalid --game-props entry {item!r} (expected path=value)")
+        lhs, rhs = item.split("=", 1)
+        parts = [p.strip() for p in lhs.strip().split(".") if p.strip()]
+        if len(parts) < 2:
+            raise ValueError(f"Invalid --game-props path {lhs!r} (expected game.<Prop> or rs/ws.<Child>...)")
+        head = parts[0].lower()
+        if head in ("game", "datamodel", "g"):
+            rkind = "G"
+        elif head in ("ws", "workspace", "w"):
+            rkind = "W"
+        elif head in ("rs", "replicatedstorage", "r"):
+            rkind = "R"
+        else:
+            raise ValueError(f"Unknown root {parts[0]!r} in --game-props (use game, rs, or ws)")
+        out.append((rkind, parts[1:], rhs.strip()))
+    return out
+
+
+def compute_game_props_sig(
+    props: Optional[Sequence[Tuple[str, List[str], str]]],
+    rb_sig: int,
+    prop_salt: int,
+    mul_a: int,
+    mul_b: int,
+) -> int:
+    if not props:
+        return 0
+    s0 = (0x243F6A88 ^ (prop_salt & 0xFFFFFFFF)) & 0xFFFFFFFF
+    s1 = rb_sig & 0xFFFFFFFF
+    s2 = 0x85A308D3
+    s3 = 0x13198A2E
+    for idx, (_, _, exp_val) in enumerate(props):
+        hv = 5381
+        for b in str(exp_val).encode("utf-8"):
+            hv = (hv * 33 + b) % 4294967296
+        s0, s1, s2, s3 = arx128_step(s0, s1, s2, s3, (hv ^ ((idx + 1) * 0x9E3779B1)) & 0xFFFFFFFF, mul_a, mul_b)
+    return (s0 ^ s2 ^ _rotl32(s1, 7) ^ (s3 >> 5)) & 0xFFFFFFFF
+
+
 def hash_game_u(
     gid: int,
     rb_sig: int,
@@ -390,7 +571,7 @@ def hash_game_u(
 
 
 # =============================================================================
-# Ephemeral Nonce + HWID 4-Round Nonlinear Feistel Challenge-Response Helpers
+# v10.0 256-Bit Ephemeral Diffie-Hellman + Server MASTER_SECRET KDF Helpers
 # =============================================================================
 def cf_djb2_u32(s: str) -> int:
     h = 5381
@@ -399,109 +580,165 @@ def cf_djb2_u32(s: str) -> int:
     return h & 0xFFFFFFFF
 
 
-def cf_xorshift_lcg_step(st: int, add_u32: int) -> int:
-    x = st & 0xFFFFFFFF
-    if x == 0:
-        x = 0x6D2B79F5
-    x = (x ^ ((x << 13) & 0xFFFFFFFF)) & 0xFFFFFFFF
-    x = (x ^ (x >> 17)) & 0xFFFFFFFF
-    x = (x ^ ((x << 5) & 0xFFFFFFFF)) & 0xFFFFFFFF
-    return (x * 1664525 + (add_u32 & 0xFFFFFFFF) + 1013904223) % 4294967296
+def cf_is_valid_dh_public(pub: int) -> bool:
+    return isinstance(pub, int) and 2 <= pub <= (P_DH - 2) and pow(pub, Q_DH, P_DH) == 1
 
 
-def cf_compute_query_mask(tok_key: int, hw_sig: int) -> int:
-    q_seed = (tok_key ^ 0x9E3779B9) & 0xFFFFFFFF
-    if q_seed == 0:
-        q_seed = 0x6D2B79F5
-    s1 = cf_xorshift_lcg_step(q_seed, hw_sig & 0xFFFFFFFF)
-    return cf_xorshift_lcg_step(s1, tok_key & 0xFFFFFFFF)
+def cf_derive_master_shard(master_secret: str, build_id: int) -> int:
+    raw = str(master_secret).encode("utf-8")
+    pad_len = max(4, ((len(raw) + 3) // 4) * 4)
+    padded = raw + b"\x00" * (pad_len - len(raw))
+    iv0, iv1, iv2, iv3 = 0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A
+    s0, s1, s2, s3 = (iv0 ^ (len(raw) & 0xFFFFFFFF)) & 0xFFFFFFFF, iv1, iv2, iv3
+    for off in range(0, pad_len, 4):
+        w = padded[off] | (padded[off + 1] << 8) | (padded[off + 2] << 16) | (padded[off + 3] << 24)
+        s0, s1, s2, s3 = arx128_step(s0, s1, s2, s3, w)
+    bid = build_id & 0xFFFFFFFF
+    s0, s1, s2, s3 = arx128_step(s0, s1, s2, s3, bid)
+    s0, s1, s2, s3 = arx128_step(s0, s1, s2, s3, (bid ^ 0x9E3779B9) & 0xFFFFFFFF)
+    f0, f1, f2, f3 = (s0 ^ iv0) & 0xFFFFFFFF, (s1 ^ iv1) & 0xFFFFFFFF, (s2 ^ iv2) & 0xFFFFFFFF, (s3 ^ iv3) & 0xFFFFFFFF
+    return (((f0 + f2) % 4294967296) ^ f1 ^ (f3 >> 9)) & 0xFFFFFFFF
 
 
-def cf_feistel_f16(x16: int, rk16: int) -> int:
-    x = x16 & 0xFFFF
-    rk = rk16 & 0xFFFF
-    u = ((x ^ rk) * 40503 + 29713) % 4294967296
-    v = ((x + rk) * 25165 + 17) % 65536
-    return (((u >> 9) ^ u ^ v) & 0xFFFF)
+def cf_fold_shared_secret128(shared_s: int) -> Tuple[int, int, int, int]:
+    words = [(shared_s >> (32 * i)) & 0xFFFFFFFF for i in range(8)]
+    return (
+        (words[0] ^ words[4]) & 0xFFFFFFFF,
+        (words[1] ^ words[5]) & 0xFFFFFFFF,
+        (words[2] ^ words[6]) & 0xFFFFFFFF,
+        (words[3] ^ words[7]) & 0xFFFFFFFF,
+    )
 
 
-def cf_derive_round_keys(nonce: int, tok_key: int, hw_sig: int) -> Tuple[int, int, int, int]:
-    st = (nonce ^ tok_key ^ 0xA53C9E17) & 0xFFFFFFFF
-    if st == 0:
-        st = 0x6D2B79F5
-    st = cf_xorshift_lcg_step(st, hw_sig)
-    rk1 = (st ^ (st >> 16)) & 0xFFFF
-    st = cf_xorshift_lcg_step(st, nonce)
-    rk2 = (st ^ (st >> 16)) & 0xFFFF
-    st = cf_xorshift_lcg_step(st, tok_key)
-    rk3 = (st ^ (st >> 16)) & 0xFFFF
-    st = cf_xorshift_lcg_step(st, (hw_sig ^ nonce) & 0xFFFFFFFF)
-    rk4 = (st ^ (st >> 16)) & 0xFFFF
-    return rk1, rk2, rk3, rk4
+def cf_derive_dh_session_key(
+    shared_s: int,
+    a_low32: int,
+    b_low32: int,
+    hw_sig: int,
+    build_id: int,
+    tok_key: int,
+) -> Tuple[int, int, int, int, int]:
+    k0, k1, k2, k3 = cf_fold_shared_secret128(shared_s)
+    k0, k1, k2, k3 = arx128_step(k0, k1, k2, k3, a_low32 & 0xFFFFFFFF)
+    k0, k1, k2, k3 = arx128_step(k0, k1, k2, k3, b_low32 & 0xFFFFFFFF)
+    k0, k1, k2, k3 = arx128_step(k0, k1, k2, k3, hw_sig & 0xFFFFFFFF)
+    k0, k1, k2, k3 = arx128_step(k0, k1, k2, k3, ((build_id ^ tok_key) & 0xFFFFFFFF))
+    ks32 = (((k0 + k2) % 4294967296) ^ k1 ^ (k3 >> 9)) & 0xFFFFFFFF
+    return ks32, k0, k1, k2, k3
 
 
-def cf_encrypt_shard_feistel32(shard32: int, nonce: int, tok_key: int, hw_sig: int) -> int:
-    rks = cf_derive_round_keys(nonce, tok_key, hw_sig)
-    L = (shard32 >> 16) & 0xFFFF
-    R = shard32 & 0xFFFF
-    for rk in rks:
-        L, R = R, (L ^ cf_feistel_f16(R, rk)) & 0xFFFF
-    return ((L << 16) | R) & 0xFFFFFFFF
+def cf_compute_dh_transcript_mac(k0: int, k1: int, k2: int, k3: int, cipher32: int) -> int:
+    m0, m1, m2, m3 = arx128_step(k0, k1, k2, k3, ((cipher32 ^ 0xA53C9E17) & 0xFFFFFFFF))
+    return (((m0 + m3) % 4294967296) ^ m1 ^ (m2 >> 11)) & 0xFFFFFFFF
 
 
-def cf_decrypt_shard_feistel32(cipher32: int, nonce: int, tok_key: int, hw_sig: int) -> int:
-    rks = cf_derive_round_keys(nonce, tok_key, hw_sig)
-    L = (cipher32 >> 16) & 0xFFFF
-    R = cipher32 & 0xFFFF
-    for rk in reversed(rks):
-        L, R = (R ^ cf_feistel_f16(L, rk)) & 0xFFFF, L
-    return ((L << 16) | R) & 0xFFFFFFFF
+def cf_encrypt_dh_shard_payload(
+    shard32: int,
+    client_pub_a: int,
+    server_priv_b: int,
+    hw_sig: int,
+    build_id: int,
+    tok_key: int,
+) -> str:
+    server_pub_b = pow(G_DH, server_priv_b, P_DH)
+    shared_s = pow(client_pub_a, server_priv_b, P_DH)
+    a_low = client_pub_a & 0xFFFFFFFF
+    b_low = server_pub_b & 0xFFFFFFFF
+    ks32, k0, k1, k2, k3 = cf_derive_dh_session_key(shared_s, a_low, b_low, hw_sig, build_id, tok_key)
+    cipher32 = ((shard32 & 0xFFFFFFFF) ^ ks32) & 0xFFFFFFFF
+    mac32 = cf_compute_dh_transcript_mac(k0, k1, k2, k3, cipher32)
+    return f"0x{server_pub_b:064x}:{cipher32:08x}:{mac32:08x}"
+
+
+def cf_decrypt_dh_shard_payload(
+    payload: str,
+    client_priv_a: int,
+    client_pub_a: int,
+    hw_sig: int,
+    build_id: int,
+    tok_key: int,
+) -> Optional[int]:
+    m = re.fullmatch(r"0x([0-9a-f]{64}):([0-9a-f]{8}):([0-9a-f]{8})", payload.strip().lower())
+    if not m:
+        return None
+    server_pub_b = int(m.group(1), 16)
+    if not cf_is_valid_dh_public(server_pub_b):
+        return None
+    cipher32 = int(m.group(2), 16) & 0xFFFFFFFF
+    got_mac = int(m.group(3), 16) & 0xFFFFFFFF
+    shared_s = pow(server_pub_b, client_priv_a, P_DH)
+    ks32, k0, k1, k2, k3 = cf_derive_dh_session_key(
+        shared_s, client_pub_a & 0xFFFFFFFF, server_pub_b & 0xFFFFFFFF, hw_sig, build_id, tok_key
+    )
+    if got_mac != cf_compute_dh_transcript_mac(k0, k1, k2, k3, cipher32):
+        return None
+    return (cipher32 ^ ks32) & 0xFFFFFFFF
+
+
+def _make_dh_decoy_payload(seed_tag: str, r: random.Random) -> str:
+    decoy_exp = (r.getrandbits(128) | (1 << 127)) & ~1
+    decoy_b = pow(G_DH, decoy_exp, P_DH)
+    salt = cf_djb2_u32(seed_tag)
+    c_hex = (r.getrandbits(32) ^ salt) & 0xFFFFFFFF
+    m_hex = (r.getrandbits(32) ^ _rotl32(salt, 13)) & 0xFFFFFFFF
+    return f"0x{decoy_b:064x}:{c_hex:08x}:{m_hex:08x}"
 
 
 def cf_worker_simulate_http(
     req_url: str,
-    key_shard: int,
+    key_shard: int = 0,
     hub_token: str = "",
     seen_nonces: Optional[Set[str]] = None,
     allowed_hwids: Optional[Set[str]] = None,
     banned_hwids: Optional[Set[str]] = None,
+    master_secret: str = "",
+    rng: Optional[random.Random] = None,
 ) -> str:
+    r = rng or random.SystemRandom()
     parsed = urllib.parse.urlsplit(req_url)
     qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
     got_tok = qs.get("t", [""])[0]
     if hub_token and got_tok != hub_token:
-        d = cf_xorshift_lcg_step(cf_djb2_u32("tok:" + got_tok) ^ 0x19F3A7C1, 0xBEEF)
-        return f"0x{d:08x}"
+        return _make_dh_decoy_payload("tok:" + got_tok, r)
 
-    raw_n = qs.get("n", [""])[0].strip().lower().removeprefix("0x")
+    raw_b = qs.get("b", ["0"])[0].strip().lower().removeprefix("0x")
+    raw_a = qs.get("a", [""])[0].strip().lower().removeprefix("0x")
     raw_h = qs.get("h", ["0"])[0].strip().lower().removeprefix("0x")
-    if not re.fullmatch(r"[0-9a-f]{1,8}", raw_n) or not re.fullmatch(r"[0-9a-f]{1,8}", raw_h):
-        d = cf_xorshift_lcg_step(cf_djb2_u32("fmt:" + raw_n) ^ 0x19F3A7C1, 0xCAFE)
-        return f"0x{d:08x}"
+    if (
+        not re.fullmatch(r"[0-9a-f]{1,8}", raw_b)
+        or not re.fullmatch(r"[0-9a-f]{1,64}", raw_a)
+        or not re.fullmatch(r"[0-9a-f]{1,8}", raw_h)
+    ):
+        return _make_dh_decoy_payload("fmt:" + raw_b, r)
 
-    enc_n = int(raw_n, 16) & 0xFFFFFFFF
+    build_id = int(raw_b, 16) & 0xFFFFFFFF
     hw_sig = int(raw_h, 16) & 0xFFFFFFFF
     hw_hex = f"{hw_sig:08x}"
+    a_hex64 = raw_a.zfill(64)
+    client_pub_a = int(a_hex64, 16)
+
+    if not cf_is_valid_dh_public(client_pub_a):
+        return _make_dh_decoy_payload("subgrp:" + a_hex64[:16], r)
 
     if banned_hwids and hw_hex in {x.lower().removeprefix("0x").zfill(8) for x in banned_hwids}:
-        return f"0x{cf_xorshift_lcg_step(hw_sig ^ 0xBAD00001, 1):08x}"
+        return _make_dh_decoy_payload("ban:" + hw_hex, r)
     if allowed_hwids and hw_hex not in {x.lower().removeprefix("0x").zfill(8) for x in allowed_hwids}:
-        return f"0x{cf_xorshift_lcg_step(hw_sig ^ 0xBAD00002, 2):08x}"
+        return _make_dh_decoy_payload("allow:" + hw_hex, r)
 
-    tok_key = cf_djb2_u32(hub_token)
-    q_mask = cf_compute_query_mask(tok_key, hw_sig)
-    nonce = (enc_n ^ q_mask) & 0xFFFFFFFF
-    if nonce == 0:
-        return "0x19f3a7c1"
-
-    n_key = f"{hw_hex}:{enc_n:08x}"
+    replay_key = f"{hw_hex}:{a_hex64}"
     if seen_nonces is not None:
-        if n_key in seen_nonces:
-            return f"0x{cf_xorshift_lcg_step(enc_n ^ 0xDEAD10CC, 99):08x}"
-        seen_nonces.add(n_key)
+        if replay_key in seen_nonces:
+            return _make_dh_decoy_payload("replay:" + replay_key[:24], r)
+        seen_nonces.add(replay_key)
 
-    resp = cf_encrypt_shard_feistel32(key_shard & 0xFFFFFFFF, nonce, tok_key, hw_sig)
-    return f"0x{resp:08x}"
+    eff_shard = (
+        cf_derive_master_shard(master_secret, build_id)
+        if master_secret
+        else (key_shard & 0xFFFFFFFF)
+    )
+    tok_key = cf_djb2_u32(hub_token)
+    server_priv_b = (r.getrandbits(128) | (1 << 127)) & ~1
+    return cf_encrypt_dh_shard_payload(eff_shard, client_pub_a, server_priv_b, hw_sig, build_id, tok_key)
 
 
 # =============================================================================
@@ -786,7 +1023,7 @@ local function _install_luau_test_env(default_gid, dom_spec_map)
             return r
         end,
         bor = function(a, b, ...)
-            if b == nil then return 0 end
+            if b == nil then return a == nil and 0 or orig_floor(a % MOD32) end
             local r = bor2(a, b)
             for i = 1, orig_select("#", ...) do r = bor2(r, orig_select(i, ...)) end
             return r
@@ -828,13 +1065,24 @@ local function _install_luau_test_env(default_gid, dom_spec_map)
             local d = b.d
             return (d[off] or 0) + (d[off + 1] or 0) * 256 + (d[off + 2] or 0) * 65536 + (d[off + 3] or 0) * 16777216
         end,
+        writeu32 = function(u, off, v)
+            local b = buf_store[u]; off = orig_floor(off)
+            if not b or off < 0 or off + 3 >= b.len then error("oob", 0) end
+            v = orig_floor(v % MOD32)
+            local d = b.d
+            d[off] = v % 256; v = (v - d[off]) / 256
+            d[off + 1] = v % 256; v = (v - d[off + 1]) / 256
+            d[off + 2] = v % 256
+            d[off + 3] = (v - d[off + 2]) / 256
+        end,
     }
 
     if not coroutine then coroutine = {} end
     coroutine.isyieldable = function() return false end
 
     local rbx_types = {}
-    _G.typeof = function(v) return rbx_types[v] or orig_type(v) end
+    local rbx_kids = {}
+    _G.typeof = function(v) return rbx_types[v] or (buf_store[v] and "buffer") or orig_type(v) end
     _G.Enum = { KeyCode = { RightControl = { Value = 305 }, RightShift = { Value = 303 }, X = { Value = 120 } } }
     _G.Vector3 = { new = function(x, y, z) return { X = x or 0, Y = y or 0, Z = z or 0, Magnitude = orig_sqrt((x or 0)^2 + (y or 0)^2 + (z or 0)^2) } end }
     _G.UDim2 = { fromOffset = function(x, y) return { X = { Scale = 0, Offset = x or 0 }, Y = { Scale = 0, Offset = y or 0 } } end }
@@ -849,17 +1097,19 @@ local function _install_luau_test_env(default_gid, dom_spec_map)
         [string.char] = true, [string.sub] = true, [string.gsub] = true, [table.concat] = true,
         [bit32.bxor] = true, [bit32.band] = true, [bit32.bor] = true, [bit32.bnot] = true,
         [bit32.lshift] = true, [bit32.rshift] = true, [buffer.create] = true, [buffer.len] = true,
-        [buffer.readu8] = true, [buffer.writeu8] = true, [buffer.readu32] = true,
+        [buffer.readu8] = true, [buffer.writeu8] = true, [buffer.readu32] = true, [buffer.writeu32] = true,
         [coroutine.isyieldable] = true, [_G.typeof] = true, [_G.Vector3.new] = true,
         [_G.UDim2.fromOffset] = true, [_G.task.wait] = true, [_G.os.clock] = true,
     }
 
-    local function make_inst(cls, name, children, on_hit)
+    local function make_inst(cls, name, children, on_hit, extra_props, on_rec_ffc)
         local u = orig_newproxy(true)
         rbx_types[u] = "Instance"
         local cmap = children or {}
+        rbx_kids[u] = cmap
         local ffc
         ffc = function(_, cname, rec)
+            if rec and on_rec_ffc then on_rec_ffc(cname) end
             if cmap[cname] ~= nil then return cmap[cname] end
             if rec then
                 for _, ch in orig_pairs(cmap) do
@@ -869,10 +1119,17 @@ local function _install_luau_test_env(default_gid, dom_spec_map)
             end
             return nil
         end
+        local get_ch = function()
+            local arr = {}
+            for _, ch in orig_pairs(cmap) do arr[#arr + 1] = ch end
+            return arr
+        end
         orig_gmt(u).__index = function(_, k)
             if k == "ClassName" then return cls end
             if k == "Name" then return name end
             if k == "FindFirstChild" then return ffc end
+            if k == "GetChildren" then return get_ch end
+            if extra_props and extra_props[k] ~= nil then return extra_props[k] end
             if cmap[k] ~= nil then return cmap[k] end
             if on_hit then on_hit(k) end
             error("STAGE2_INST_" .. tostring(k), 0)
@@ -883,20 +1140,39 @@ local function _install_luau_test_env(default_gid, dom_spec_map)
     local function make_rbx_env(gid, on_stage2_hit, opts)
         opts = opts or {}
         local ren = opts.rename_dom or {}
+        local rec_cb = opts.on_rec_ffc
         local function rn(nm) return ren[nm] or nm end
         local rs_ch, ws_ch = {}, {}
+        local node_by_orig = {}
         if not opts.no_dom and dom_spec_map and dom_spec_map[gid] then
             for _, item in ipairs(dom_spec_map[gid]) do
-                local rtag, nm = item[1], rn(item[2])
-                if rtag == "W" then
-                    ws_ch[nm] = make_inst("Folder", nm, nil, on_stage2_hit)
-                else
-                    rs_ch[nm] = make_inst("Folder", nm, nil, on_stage2_hit)
+                local rtag = item[1]
+                local cls, orig_nm, parent_orig = "Folder", item[2], nil
+                if item[3] ~= nil and item[4] ~= nil then
+                    cls, orig_nm, parent_orig = item[2], item[3], item[4]
+                elseif item[3] ~= nil then
+                    cls, orig_nm = item[2], item[3]
+                end
+                local nm = rn(orig_nm)
+                if nm ~= "DROP" then
+                    local sub_map = {}
+                    local inst = make_inst(cls, nm, sub_map, on_stage2_hit, nil, rec_cb)
+                    node_by_orig[orig_nm] = sub_map
+                    if parent_orig and node_by_orig[parent_orig] then
+                        node_by_orig[parent_orig][nm] = inst
+                    elseif rtag == "W" then
+                        ws_ch[nm] = inst
+                    else
+                        rs_ch[nm] = inst
+                    end
                 end
             end
+            ws_ch["Baseplate"] = make_inst("Part", "Baseplate", {
+                Decoy = make_inst("Folder", "Decoy", nil, on_stage2_hit, nil, rec_cb),
+            }, on_stage2_hit, nil, rec_cb)
         end
-        local rs_obj = make_inst("ReplicatedStorage", "ReplicatedStorage", rs_ch, on_stage2_hit)
-        local ws = make_inst("Workspace", "Workspace", ws_ch, on_stage2_hit)
+        local rs_obj = make_inst("ReplicatedStorage", "ReplicatedStorage", rs_ch, on_stage2_hit, opts.rs_props, rec_cb)
+        local ws = make_inst("Workspace", "Workspace", ws_ch, on_stage2_hit, opts.ws_props, rec_cb)
         local gm = orig_newproxy(true)
         rbx_types[gm] = "Instance"
         local get_svc = function(_, svc)
@@ -922,6 +1198,7 @@ local function _install_luau_test_env(default_gid, dom_spec_map)
             if k == "GetService" then return get_svc end
             if k == "IsLoaded" then return is_loaded end
             if k == "HttpGet" then return http_get end
+            if opts.game_props and opts.game_props[k] ~= nil then return opts.game_props[k] end
             if on_stage2_hit then on_stage2_hit(k) end
             error("STAGE2_GAME_" .. tostring(k), 0)
         end
@@ -1047,7 +1324,7 @@ def compute_untampered_sponge128(
 
 
 # =============================================================================
-# Stage-2 Prometheus Vmify Bridge (v9.0)
+# Stage-2 Prometheus Vmify Bridge (v10.0)
 # =============================================================================
 class PrometheusBridge:
     def __init__(self, prom_src_override: Optional[str] = None) -> None:
@@ -1161,20 +1438,20 @@ class PrometheusBridge:
             local function computeOneWayKTag(eq1, eq2, idx, cfg)
                 local h = (eq1 * cfg.tag_m1 + eq2 * cfg.tag_m2 + idx * cfg.tag_m3) % MOD32
                 h = bxor32(h, rshift32(h, 15))
-                h = (h * 1664525 + eq2 + cfg.tag_inc) % MOD32
+                h = (h * cfg.tag_lcg_m + eq2 + cfg.tag_inc) % MOD32
                 return bxor32(h, rshift32(h, 13)) % 65536
             end
 
-            local function computeIntMask7(pseed, k3, k4, idx, m1, m2)
+            local function computeIntMask7(pseed, k3, k4, idx, m1, m2, lcgM, lcgC)
                 local h = (bxor32(pseed, k3) * m1 + (k4 % 16777216) + idx * m2) % MOD32
                 h = bxor32(h, rshift32(h, 15))
-                h = (h * 1664525 + 1013904223) % MOD32
+                h = (h * lcgM + lcgC) % MOD32
                 return bxor32(h, rshift32(h, 12)) % 128
             end
 
             local function serializeProto(proto, layout, out, strSalt, opSalt, cfg, isChild)
-                strSalt = (strSalt + 1 * cfg.rp_lmul1) % 16777216
-                opSalt = (opSalt + 1 * cfg.rp_lmul2) % 16777216
+                strSalt = strSalt % 16777216
+                opSalt = opSalt % 16777216
                 local k4_16 = math.floor(cfg.k4 % 65536)
                 local pseed = bxor32((strSalt * cfg.ps_m1 + opSalt * cfg.ps_m2 + cfg.ps_inc) % MOD32, cfg.k1)
                 local ikey = bxor32(k4_16, (strSalt * cfg.ik_m1 + opSalt * cfg.ik_m2) % 65536)
@@ -1260,14 +1537,14 @@ class PrometheusBridge:
                             local t = type(c)
                             local cvst = constVst[i] or 0
                             local eq1 = bxor32((cfg.k2 + i * cfg.q_m1) % MOD32, bxor32(cfg.k4, bxor32(pseed, cvst)))
-                            local eq2 = bxor32((cfg.k3 + i * cfg.q_m2 + 1 * cfg.q_ml) % MOD32, cfg.k1)
+                            local eq2 = bxor32((cfg.k3 + i * cfg.q_m2) % MOD32, cfg.k1)
                             local etag = computeOneWayKTag(eq1, eq2, i, cfg)
                             if t == "boolean" then
                                 emitEncByte(c and cfg.t_true or cfg.t_false)
                                 emitU16LE(etag)
                             elseif t == "number" then
                                 if c == math.floor(c) and c >= -2147483647 and c <= 2147483647 and (c ~= 0 or 1/c > 0) then
-                                    local numMask = computeIntMask7(pseed, cfg.k3, cfg.k4, i, cfg.num_m1, cfg.num_m2)
+                                    local numMask = computeIntMask7(pseed, cfg.k3, cfg.k4, i, cfg.num_m1, cfg.num_m2, cfg.im_lcg_m, cfg.im_lcg_c)
                                     if c >= 0 then
                                         emitEncByte(cfg.t_pint)
                                         emitU16LE(etag)
@@ -1355,22 +1632,26 @@ class PrometheusBridge:
                         emitVarint(#children)
                         for i = 1, #children do
                             local child = children[i]
-                            local caps = child.captures or {{}}
-                            emitVarint(#caps)
-                            for ci = 1, #caps do
-                                emitEncByte(caps[ci][1])
-                                emitVarint(caps[ci][2])
+                            local nid = child.nativeId or 0
+                            emitVarint(nid)
+                            if nid == 0 then
+                                local caps = child.captures or {{}}
+                                emitVarint(#caps)
+                                for ci = 1, #caps do
+                                    emitEncByte(caps[ci][1])
+                                    emitVarint(caps[ci][2])
+                                end
+                                local childOut = {{}}
+                                serializeProto(
+                                    child, layout, childOut,
+                                    (strSalt * cfg.ch_m1 + i * cfg.ch_m2 + cfg.ch_a1) % 16777216,
+                                    (opSalt * cfg.ch_m3 + i * cfg.ch_m4 + cfg.ch_a2) % 16777216,
+                                    cfg, true
+                                )
+                                local childBlob = table.concat(childOut)
+                                emitVarint(#childBlob)
+                                out[#out + 1] = childBlob
                             end
-                            local childOut = {{}}
-                            serializeProto(
-                                child, layout, childOut,
-                                (strSalt * cfg.ch_m1 + i * cfg.ch_m2 + cfg.ch_a1) % 16777216,
-                                (opSalt * cfg.ch_m3 + i * cfg.ch_m4 + cfg.ch_a2) % 16777216,
-                                cfg, true
-                            )
-                            local childBlob = table.concat(childOut)
-                            emitVarint(#childBlob)
-                            out[#out + 1] = childBlob
                         end
                     end
                 end
@@ -1390,11 +1671,17 @@ class PrometheusBridge:
                 local ast = Parser:new({{ LuaVersion = "LuaU" }}):parse(code, filename)
                 analyzeBindings(ast)
                 local layout = Layout.new(seed)
-                local proto = Compiler:compile(ast)
+                local compileOpts = {{
+                    vst_mul = cfg.vst_mul,
+                    vst_inc = cfg.vst_inc,
+                    vst_shr = cfg.vst_shr,
+                    is_luau = cfg.is_luau,
+                }}
+                local proto = Compiler:compile(ast, compileOpts)
                 local totalInsns, totalConsts, totalProtos = countProtoStats(proto)
 
                 local ps = bxor32(
-                    (cfg.k1 + 1 * cfg.inv_lmul) % MOD32,
+                    cfg.k1 % MOD32,
                     bxor32(cfg.k2, (cfg.k3 * cfg.perm_m1 + cfg.k4) % MOD32)
                 )
                 if ps == 0 then ps = cfg.perm_nz end
@@ -1441,8 +1728,15 @@ class PrometheusBridge:
                     psh2 = cfg.psh2, psh3 = cfg.psh3, plcg_m = cfg.plcg_m, plcg_c = cfg.plcg_c,
                     pc_mul = cfg.pc_mul, q_m1 = cfg.q_m1, q_m2 = cfg.q_m2, q_ml = cfg.q_ml,
                     st_fetch = cfg.st_fetch, st_disp_lo = cfg.st_disp_lo, st_disp_hi = cfg.st_disp_hi,
-                    st_exec = cfg.st_exec,
+                    st_exec = cfg.st_exec, vst_mul = cfg.vst_mul, vst_inc = cfg.vst_inc, vst_shr = cfg.vst_shr,
                 }}
+
+                local nfParts = {{}}
+                local nsrcs = proto.nativeSources or {{}}
+                for idx = 1, #nsrcs do
+                    nfParts[#nfParts + 1] = string.format("[%d] = (%s)", idx, nsrcs[idx])
+                end
+                local nativeFnsInit = (#nfParts > 0) and ("{{ " .. table.concat(nfParts, ", ") .. " }}") or "nil"
 
                 local f = layout.fields
                 local rawRt = Runtime.build(layout, rtOpts)
@@ -1452,9 +1746,7 @@ class PrometheusBridge:
                 rawRt = rawRt:gsub("if x == nil then nativeError%([^%)]+%) end", "if x == nil then return end")
                 rawRt = rawRt:gsub('__UPV_SEL__%("#",%s*%.%.%.%)', "__UPV_SEL__(_sharp, ...)")
                 rawRt = rawRt:gsub('nativeSelect%("#",%s*%.%.%.%)', "__UPV_SEL__(_sharp, ...)")
-                rawRt = rawRt:gsub("_hsalt,%s*0%s*}}", "_hsalt, 0, 0, 0, 0, 0, 0, 0, 0, 0 }}")
 
-                local lnDef = cfg.is_luau and "0" or "1"
                 local readBlobByte = cfg.is_luau and "__UPV_BRU8__(_blob, _pos - 1)" or "(_blob[_pos] or 0)"
                 local allocEncK = cfg.is_luau
                     and "local _eb_arr = __UPV_BCREATE__(_l); for _j = 1, _l do __UPV_BWU8__(_eb_arr, _j - 1, __UPV_BRU8__(_blob, _pos - 1)); _pos = _pos + 1 end; _enc_k[_i] = _eb_arr"
@@ -1539,7 +1831,7 @@ class PrometheusBridge:
                     elseif _tag == %d or _tag == %d then
                         local _ih = (_bxor(_pseed, _k3v) * %d + _k4_24 + _i * %d) %% 4294967296
                         _ih = _bxor(_ih, _rshift(_ih, 15))
-                        _ih = (_ih * 1664525 + 1013904223) %% 4294967296
+                        _ih = (_ih * %d + %d) %% 4294967296
                         local _imk = _bxor(_ih, _rshift(_ih, 12)) %% 128
                         local _iv = _bxor(_rv(), _imk)
                         _cons[_i] = (_tag == %d) and _iv or (-_iv)
@@ -1557,7 +1849,7 @@ class PrometheusBridge:
                 local _etag = _ktbl[_idx]
                 local _th = (_q1_32 * %d + _q2_32 * %d + _idx * %d) %% 4294967296
                 _th = _bxor(_th, _rshift(_th, 15))
-                _th = (_th * 1664525 + _q2_32 + %d) %% 4294967296
+                _th = (_th * %d + _q2_32 + %d) %% 4294967296
                 local _chk = _bxor(_th, _rshift(_th, 13)) %% 65536
                 local _valid = (_etag ~= nil and _chk == _etag)
                 local _nc = _nocache[_idx]
@@ -1611,12 +1903,51 @@ class PrometheusBridge:
             end
             _rs = 0x%X]=],
                         cfg.t_str, cfg.t_sstr, allocEncK, cfg.t_sstr, cfg.t_ref,
-                        cfg.t_false, cfg.t_true, cfg.t_pint, cfg.t_nint, cfg.num_m1, cfg.num_m2, cfg.t_pint,
-                        cfg.t_float, f.constants, cfg.tag_m1, cfg.tag_m2, cfg.tag_m3, cfg.tag_inc,
+                        cfg.t_false, cfg.t_true, cfg.t_pint, cfg.t_nint, cfg.num_m1, cfg.num_m2, cfg.im_lcg_m, cfg.im_lcg_c, cfg.t_pint,
+                        cfg.t_float, f.constants, cfg.tag_m1, cfg.tag_m2, cfg.tag_m3, cfg.tag_lcg_m, cfg.tag_inc,
                         cfg.q_mix, cfg.st_m1, cfg.st_m2, cfg.st_m3, cfg.st_inc, cfg.st_nz,
                         readEncKByte, cfg.sh1, cfg.sh2, cfg.sh3, cfg.lcg_mul, cfg.lcg_inc, nextState[5]
                     ),
-                    [6] = string.format([=[
+                    [6] = cfg.is_luau and string.format([=[
+            local _ncode = _rv()
+            if _bad or _ncode > _end then return nil end
+            local _ikey = _bxor(_k4_16, (_ss * %d + _os * %d) %% 65536)
+            if _ikey == 0 then _ikey = %d end
+            local _jkey = _bxor(_ikey, (_os * %d + %d) %% 65536)
+            if _jkey == 0 then _jkey = %d end
+            local _cbuf, _arrs = __UPV_BCREATE__(_ncode * 20), {{}}
+            local _code = {{ [-1] = _jkey, [0] = _ikey, [1] = _cbuf, [2] = _arrs }}
+            for _i = 1, _ncode do
+                if _pos + 1 > _end then return nil end
+                local _op = _bxor(_rb(), (_i * %d + _os) %% 256)
+                local _mask = _bxor(_rb(), (_i * %d + _ss) %% 256)
+                local _im = _bxor(_ikey, (_i * %d) %% 65536)
+                local _base = (_i - 1) * 20
+                __UPV_BWU32__(_cbuf, _base, _bxor(_op, _im %% 256) + _mask * 256)
+                local _m = _mask
+                for _slot = 2, 5 do
+                    local _st = _m %% 4; _m = (_m - _st) / 4
+                    local _woff = _base + (_slot - 1) * 4
+                    if _st == 1 or _st == 2 then
+                        __UPV_BWU32__(_cbuf, _woff, _bxor(_rv(), _im))
+                    elseif _st == 3 then
+                        __UPV_BWU32__(_cbuf, _woff, _im)
+                        local _al = _rv()
+                        if _bad or _al > _end then return nil end
+                        local _arr = {{}}
+                        for _j = 1, _al do _arr[_j] = _rv() end
+                        local _arow = _arrs[_i]
+                        if not _arow then _arow = {{}}; _arrs[_i] = _arow end
+                        _arow[_slot] = _arr
+                    else
+                        __UPV_BWU32__(_cbuf, _woff, _im)
+                    end
+                end
+            end
+            if _bad then return nil end
+            _p[%d] = _code
+            _rs = 0x%X]=], cfg.ik_m1, cfg.ik_m2, cfg.ik_nz, cfg.jk_m1, cfg.jk_inc, cfg.jk_nz, cfg.op_m1, cfg.mode_m1, cfg.pc_mul, f.code, nextState[6])
+                    or string.format([=[
             local _ncode = _rv()
             if _bad or _ncode > _end then return nil end
             local _ikey = _bxor(_k4_16, (_ss * %d + _os * %d) %% 65536)
@@ -1652,18 +1983,24 @@ class PrometheusBridge:
             if _bad or _nch > 1024 then return nil end
             local _ch = {{}}
             for _i = 1, _nch do
-                local _nc = _rv()
-                if _bad or _nc > 512 then return nil end
-                local _cc = {{}}
-                for _ci = 1, _nc do _cc[_ci] = {{ _rb(), _rv() }} end
-                local _clen = _rv()
-                if _bad or _clen < 4 or (_pos + _clen - 1) > _end then return nil end
-                _ch[_i] = {{
-                    [0] = 1, _pos, _pos + _clen - 1,
-                    (_ss * %d + _i * %d + %d) %% 16777216,
-                    (_os * %d + _i * %d + %d) %% 16777216, _cc,
-                }}
-                _pos = _pos + _clen
+                local _nid = _rv()
+                if _bad then return nil end
+                if _nid > 0 then
+                    _ch[_i] = {{ [0] = 2, _nid }}
+                else
+                    local _nc = _rv()
+                    if _bad or _nc > 512 then return nil end
+                    local _cc = {{}}
+                    for _ci = 1, _nc do _cc[_ci] = {{ _rb(), _rv() }} end
+                    local _clen = _rv()
+                    if _bad or _clen < 4 or (_pos + _clen - 1) > _end then return nil end
+                    _ch[_i] = {{
+                        [0] = 1, _pos, _pos + _clen - 1,
+                        (_ss * %d + _i * %d + %d) %% 16777216,
+                        (_os * %d + _i * %d + %d) %% 16777216, _cc,
+                    }}
+                    _pos = _pos + _clen
+                end
             end
             _p[%d] = _ch
             _rs = 0x%X]=], cfg.ch_m1, cfg.ch_m2, cfg.ch_a1, cfg.ch_m3, cfg.ch_m4, cfg.ch_a2, f.children, nextState[7]),
@@ -1727,9 +2064,11 @@ return function(_blob, _blen, _k1, _k2, _k3, _k4, _bxor, _band, _lshift, _rshift
         end
         return _parts[1]
     end
+    local _ln_base = (__UPV_DINFO__ and __UPV_DINFO__(_gk1, _l_str)) or 0
+    local _native_fns = __NATIVE_FNS_INIT__
     local function _rproto(_off, _end, _ss, _os, _in_caps)
         local _pos, _bad = _off, false
-        local _ln_rp = (__UPV_DINFO__ and __UPV_DINFO__(_rproto, _l_str)) or %s
+        local _ln_rp = (((__UPV_DINFO__ and __UPV_DINFO__(_rproto, _l_str)) or _ln_base) - _ln_base) %% 65536
         _ss = (_ss + _ln_rp * %d) %% 16777216
         _os = (_os + _ln_rp * %d) %% 16777216
         local _k1v, _k2v, _k3v, _k4v = _gk1(), _gk2(), _gk3(), _gk4()
@@ -1794,7 +2133,7 @@ __RPROTO_SECTIONS__
     local function _mat(_desc) return _rproto(_desc[1], _desc[2], _desc[3], _desc[4], _desc[5]) end
     local _root = _rproto(1, _blen, _init_ss, _init_os, nil)
     if not _root then return end
-    local _Information = {{ _root, _gk1, _gk2, _gk3, _gk4, _hsalt, _mat }}
+    local _Information = {{ _root, _gk1, _gk2, _gk3, _gk4, _hsalt, _mat, _ln_base, _native_fns }}
     _root = nil
     __VM_RUNTIME_BODY__
 end
@@ -1803,16 +2142,17 @@ end
                     cfg.km1, cfg.km2, cfg.km3, cfg.km4,
                     cfg.base_ss24, cfg.base_os24,
                     cfg.ps_arx1, cfg.ps_arx2,
-                    lnDef, cfg.rp_lmul1, cfg.rp_lmul2,
+                    cfg.rp_lmul1, cfg.rp_lmul2,
                     cfg.ps_m1, cfg.ps_m2, cfg.ps_inc,
                     readBlobByte, rpSt[cfg.sec_order[1]]
                 )
 
+                unpackAndRunSrc = unpackAndRunSrc:gsub("__NATIVE_FNS_INIT__", function() return nativeFnsInit end)
                 unpackAndRunSrc = unpackAndRunSrc:gsub("__RPROTO_SECTIONS__", function() return rprotoCffBody end)
                 rawRt = rawRt:gsub("__PROTOTYPES__", "_Information")
                 unpackAndRunSrc = unpackAndRunSrc:gsub("__VM_RUNTIME_BODY__", function() return rawRt end)
 
-                local rtAst = Parser:new({{ LuaVersion = "Lua51" }}):parse(unpackAndRunSrc, "vm_rt")
+                local rtAst = Parser:new({{ LuaVersion = cfg.is_luau and "LuaU" or "Lua51" }}):parse(unpackAndRunSrc, "vm_rt")
                 analyzeBindings(rtAst)
                 if type(NameGenerators.MangledShuffled.prepare) == "function" then
                     NameGenerators.MangledShuffled.prepare(rtAst)
@@ -1900,7 +2240,7 @@ class IdentifierGenerator:
 
 
 # =============================================================================
-# Core v9.0 Dual-VM Polymorphic Compiler
+# Core v10.0 Dual-VM Polymorphic Compiler
 # =============================================================================
 def compile_polymorphic_vm(
     clean_source: str,
@@ -1909,20 +2249,25 @@ def compile_polymorphic_vm(
     file_seed: Optional[int] = None,
     target: str = "luau",
     game_ids: Optional[Tuple[int, int]] = None,
-    dom_profile_1: Optional[Tuple[int, Sequence[Tuple[str, str]]]] = None,
-    dom_profile_2: Optional[Tuple[int, Sequence[Tuple[str, str]]]] = None,
+    dom_profile_1: Optional[Tuple[int, Sequence[DomEntrySpec]]] = None,
+    dom_profile_2: Optional[Tuple[int, Sequence[DomEntrySpec]]] = None,
     remote_key_url: Optional[str] = None,
     remote_key_shard: int = 0,
+    remote_master_secret: str = "",
+    build_id: Optional[int] = None,
+    game_props: Optional[Sequence[Tuple[str, List[str], str]]] = None,
+    game_props_2: Optional[Sequence[Tuple[str, List[str], str]]] = None,
     obfuscate_module_ids: bool = True,
 ) -> str:
     """
-    Compiles `clean_source` into a single-line v9.0 Dual-VM obfuscated Luau/Lua51 chunk.
-    - When `game_ids`, `dom_profile_*`, and `remote_key_url` are omitted (`None`), emits
-      Universal Luau / Lua5.1 output (runs in any Luau or Roblox environment while keeping
-      full 128-bit ARX anti-tamper/anti-hook sponge + Stage-1/Stage-2 VM protection).
-    - When `game_ids` / `dom_profile_*` / `remote_key_url` are provided, binds decryption
-      cryptographically to the target Roblox Universe `GameId`(s), `k-of-n` Lagrange Quorum
-      DOM anchors, and/or ephemeral Feistel Cloudflare Worker key shard.
+    Compiles `clean_source` into a single-line v10.0 Dual-VM obfuscated Luau/Lua51 chunk.
+    - When `game_ids`, `dom_profile_*`, `game_props*`, and `remote_key_url` are omitted (`None`),
+      emits Universal Luau / Lua 5.1 output while keeping full 128-bit ARX anti-tamper/anti-hook
+      sponge + Fermat Stage-1 + Packed `buffer` Stage-2 VM + native `LPH_NO_VIRTUALIZE` support.
+    - When `game_ids` / `dom_profile_*` / `game_props*` / `remote_key_url` are provided, binds
+      decryption cryptographically to Roblox Universe `GameId`(s), zero-string ARX-128 preimage
+      `k-of-n` Shamir DOM shares (via shallow container `GetChildren()`), live external properties,
+      and/or 256-bit Ephemeral Diffie-Hellman Cloudflare Worker key transport.
     """
     if bridge is None:
         bridge = PrometheusBridge()
@@ -1930,7 +2275,7 @@ def compile_polymorphic_vm(
         file_seed = int.from_bytes(os.urandom(8), "little")
     rng = random.Random(file_seed)
     is_luau = target == "luau"
-    lock_roblox = is_luau and bool(game_ids or dom_profile_1 or remote_key_url)
+    lock_roblox = is_luau and bool(game_ids or dom_profile_1 or remote_key_url or game_props or game_props_2)
 
     def rand_safe(lo: int, hi: int) -> int:
         while True:
@@ -1938,8 +2283,22 @@ def compile_polymorphic_vm(
             if v not in FORBIDDEN_MAGIC_NUMS:
                 return v
 
+    def rand_lcg_mul4() -> int:
+        m = rng.randint(275_001, 485_000) * 4 + 1
+        while m == 1664525 or m in FORBIDDEN_MAGIC_NUMS:
+            m = rng.randint(275_001, 485_000) * 4 + 1
+        return m
+
+    def rand_lcg_odd() -> int:
+        c = rng.randint(150_000_001, 440_000_000) * 2 + 1
+        while c == 1013904223 or c in FORBIDDEN_MAGIC_NUMS:
+            c = rng.randint(150_000_001, 440_000_000) * 2 + 1
+        return c
+
     if obfuscate_module_ids and clean_source.startswith("local __modules = {"):
         clean_source = obfuscate_bundled_module_keys(clean_source, rng)
+
+    eff_build_id = (build_id & 0xFFFFFFFF) if build_id is not None else rand_safe(0x100001, 0x7EFFFFFF)
 
     iv0 = rand_safe(100_000_001, 0x7EFFFFFF)
     iv1 = rand_safe(100_000_001, 0x7EFFFFFF)
@@ -1952,7 +2311,6 @@ def compile_polymorphic_vm(
     s1_nonce = rand_safe(100_000_001, 0x7EFFFFFF)
     dom_arx1 = rng.randint(275_001, 485_000) * 4 + 1
     dom_arx2 = rng.randint(275_001, 485_000) * 4 + 1
-    rem_shard32 = (remote_key_shard & 0xFFFFFFFF) if (lock_roblox and remote_key_url) else 0
 
     while True:
         mt_lock = rand_safe(201, 8999)
@@ -1999,15 +2357,19 @@ def compile_polymorphic_vm(
     ) % 4294967296
     rem_local_fallback = (beh_expected ^ ((can_val * 65537 + behav * 257) % 4294967296)) & 0xFFFFFFFF
     rem_local_rot = ((rem_local_fallback >> 7) | ((rem_local_fallback << 25) & 0xFFFFFFFF)) & 0xFFFFFFFF
-    eff_rem32 = (remote_key_shard & 0xFFFFFFFF) if (lock_roblox and remote_key_url) else (rem_local_fallback if lock_roblox else 0)
+    if lock_roblox and remote_key_url:
+        eff_rem32 = (
+            cf_derive_master_shard(remote_master_secret, eff_build_id)
+            if remote_master_secret
+            else (remote_key_shard & 0xFFFFFFFF)
+        )
+    else:
+        eff_rem32 = rem_local_fallback if lock_roblox else 0
     eff_rem_rot = ((eff_rem32 >> 7) | ((eff_rem32 << 25) & 0xFFFFFFFF)) & 0xFFFFFFFF
     inv_mul1 = rng.randint(37, 251) * 2 + 1
     inv_mul2 = rng.randint(19, 241) * 2 + 1
 
-    dom_m1 = rand_safe(1009, 65521)
-    dom_m2 = rand_safe(1009, 65521)
     dom_primes = (PRIME_P, PRIME_P2, PRIME_P3)
-
     g_shifts = rng.choice(MARSAGLIA_TRIPLES)
     g_lcg_m = rng.randint(275_001, 480_000) * 4 + 1
     g_lcg_c = rng.randint(250_000_001, 650_000_000) * 2 + 1
@@ -2018,6 +2380,7 @@ def compile_polymorphic_vm(
 
     target_g1 = game_ids[0] if game_ids else 0
     target_g2 = game_ids[1] if (game_ids and len(game_ids) > 1) else target_g1
+    eff_gid_mode = bool(game_ids)
     has_dom1 = lock_roblox and dom_profile_1 is not None and len(dom_profile_1[1]) >= 2
     has_dom2 = lock_roblox and dom_profile_2 is not None and len(dom_profile_2[1]) >= 2 and target_g2 != target_g1
 
@@ -2032,46 +2395,78 @@ def compile_polymorphic_vm(
         else:
             dom_sec_2.append(dom_sec_1[m_idx])
 
+    dom_r_id = rand_safe(100_001, 0x3EFFFFFF)
+    dom_w_id = rand_safe(100_001, 0x3EFFFFFF)
+    while dom_w_id == dom_r_id:
+        dom_w_id = rand_safe(100_001, 0x3EFFFFFF)
+    dom_salt = rand_safe(100_001, 0x3EFFFFFF)
+    dom1_tags: List[int] = []
+    dom2_tags: List[int] = []
     dom1_shares_3: List[List[int]] = [[], [], []]
     dom2_shares_3: List[List[int]] = [[], [], []]
+
     if has_dom1 and dom_profile_1 is not None:
-        thr1, entries1 = dom_profile_1
-        names1 = [nm for _, nm in entries1]
-        for m_idx, pr in enumerate(dom_primes):
-            dom1_shares_3[m_idx] = generate_quorum_dom_shares(
-                secret=dom_sec_1[m_idx], names=names1, threshold=thr1,
-                dom_m1=dom_m1 + m_idx * 17, dom_m2=dom_m2 + m_idx * 29,
-                id_offset=0, rb_sig=EXPECTED_RB_SIG,
-                forbidden_vals=(dom_sec_2[m_idx],) if has_dom2 else (),
-                rng=rng, prime=pr,
-            )
-    if has_dom2 and dom_profile_2 is not None:
-        thr2, entries2 = dom_profile_2
-        names2 = [nm for _, nm in entries2]
-        for m_idx, pr in enumerate(dom_primes):
-            dom2_shares_3[m_idx] = generate_quorum_dom_shares(
-                secret=dom_sec_2[m_idx], names=names2, threshold=thr2,
-                dom_m1=dom_m1 + m_idx * 17, dom_m2=dom_m2 + m_idx * 29,
-                id_offset=8, rb_sig=EXPECTED_RB_SIG,
-                forbidden_vals=(dom_sec_1[m_idx],),
-                rng=rng, prime=pr,
-            )
+        while True:
+            dom_r_id = rand_safe(100_001, 0x3EFFFFFF)
+            dom_w_id = rand_safe(100_001, 0x3EFFFFFF)
+            if dom_r_id == dom_w_id:
+                continue
+            dom_salt = rand_safe(100_001, 0x3EFFFFFF)
+            try:
+                dom1_tags, dom1_shares_3 = generate_preimage_quorum_dom_shares(
+                    secrets_3=dom_sec_1,
+                    entries=dom_profile_1[1],
+                    threshold=dom_profile_1[0],
+                    gid=target_g1 if eff_gid_mode else 0,
+                    dom_r_id=dom_r_id,
+                    dom_w_id=dom_w_id,
+                    rb_sig=EXPECTED_RB_SIG,
+                    dom_salt=dom_salt,
+                    dom_arx1=dom_arx1,
+                    dom_arx2=dom_arx2,
+                    forbidden_3=dom_sec_2 if has_dom2 else (0, 0, 0),
+                    rng=rng,
+                )
+                if has_dom2 and dom_profile_2 is not None:
+                    dom2_tags, dom2_shares_3 = generate_preimage_quorum_dom_shares(
+                        secrets_3=dom_sec_2,
+                        entries=dom_profile_2[1],
+                        threshold=dom_profile_2[0],
+                        gid=target_g2 if eff_gid_mode else 0,
+                        dom_r_id=dom_r_id,
+                        dom_w_id=dom_w_id,
+                        rb_sig=EXPECTED_RB_SIG,
+                        dom_salt=dom_salt,
+                        dom_arx1=dom_arx1,
+                        dom_arx2=dom_arx2,
+                        forbidden_3=dom_sec_1,
+                        rng=rng,
+                    )
+            except ValueError:
+                continue
+            combined_tags = set(dom1_tags) | set(dom2_tags)
+            if len(combined_tags) == len(dom1_tags) + len(dom2_tags) and not (combined_tags & FORBIDDEN_MAGIC_NUMS):
+                break
+
+    prop_salt = rand_safe(100_001, 0x3EFFFFFF)
+    prop_sig_1 = compute_game_props_sig(game_props, EXPECTED_RB_SIG, prop_salt, dom_arx1, dom_arx2) if lock_roblox else 0
+    eff_props_2 = game_props_2 if game_props_2 is not None else game_props
+    prop_sig_2 = compute_game_props_sig(eff_props_2, EXPECTED_RB_SIG, prop_salt, dom_arx1, dom_arx2) if lock_roblox else 0
 
     if lock_roblox:
         dmix_1 = [
-            (EXPECTED_RB_SIG ^ dom_sec_1[0] ^ eff_rem32) & 0xFFFFFFFF,
-            (EXPECTED_RB_SIG ^ dom_sec_1[1] ^ eff_rem_rot) & 0xFFFFFFFF,
-            (EXPECTED_RB_SIG ^ ((dom_sec_1[0] * 257 + eff_rem32) % 4294967296) ^ dom_sec_1[2]) & 0xFFFFFFFF,
-            (EXPECTED_RB_SIG ^ ((dom_sec_1[1] * 521 + dom_sec_1[2]) % 4294967296) ^ eff_rem32) & 0xFFFFFFFF,
+            (EXPECTED_RB_SIG ^ dom_sec_1[0] ^ eff_rem32 ^ prop_sig_1) & 0xFFFFFFFF,
+            (EXPECTED_RB_SIG ^ dom_sec_1[1] ^ eff_rem_rot ^ _rotl32(prop_sig_1, 11)) & 0xFFFFFFFF,
+            (EXPECTED_RB_SIG ^ ((dom_sec_1[0] * 257 + eff_rem32) % 4294967296) ^ dom_sec_1[2] ^ prop_sig_1) & 0xFFFFFFFF,
+            (EXPECTED_RB_SIG ^ ((dom_sec_1[1] * 521 + dom_sec_1[2]) % 4294967296) ^ eff_rem32 ^ _rotl32(prop_sig_1, 19)) & 0xFFFFFFFF,
         ]
         dmix_2 = [
-            (EXPECTED_RB_SIG ^ dom_sec_2[0] ^ eff_rem32) & 0xFFFFFFFF,
-            (EXPECTED_RB_SIG ^ dom_sec_2[1] ^ eff_rem_rot) & 0xFFFFFFFF,
-            (EXPECTED_RB_SIG ^ ((dom_sec_2[0] * 257 + eff_rem32) % 4294967296) ^ dom_sec_2[2]) & 0xFFFFFFFF,
-            (EXPECTED_RB_SIG ^ ((dom_sec_2[1] * 521 + dom_sec_2[2]) % 4294967296) ^ eff_rem32) & 0xFFFFFFFF,
+            (EXPECTED_RB_SIG ^ dom_sec_2[0] ^ eff_rem32 ^ prop_sig_2) & 0xFFFFFFFF,
+            (EXPECTED_RB_SIG ^ dom_sec_2[1] ^ eff_rem_rot ^ _rotl32(prop_sig_2, 11)) & 0xFFFFFFFF,
+            (EXPECTED_RB_SIG ^ ((dom_sec_2[0] * 257 + eff_rem32) % 4294967296) ^ dom_sec_2[2] ^ prop_sig_2) & 0xFFFFFFFF,
+            (EXPECTED_RB_SIG ^ ((dom_sec_2[1] * 521 + dom_sec_2[2]) % 4294967296) ^ eff_rem32 ^ _rotl32(prop_sig_2, 19)) & 0xFFFFFFFF,
         ]
         unil_dmix = [rem_local_fallback, rem_local_rot, rem_local_fallback, rem_local_fallback]
-        eff_gid_mode = bool(game_ids)
         for j_idx, pr in enumerate(GAME_PRIMES):
             gnz = rand_safe(100_000_001, 0x7EFFFFFF)
             while True:
@@ -2081,7 +2476,7 @@ def compile_polymorphic_vm(
                 u1 = hash_game_u(target_g1 if eff_gid_mode else 0, dmix_1[j_idx], gs, g_shifts, g_lcg_m, g_lcg_c, pr, gh_nz=gnz)
                 u2 = hash_game_u(target_g2 if eff_gid_mode else 0, dmix_2[j_idx], gs, g_shifts, g_lcg_m, g_lcg_c, pr, gh_nz=gnz)
                 unil = hash_game_u(0, unil_dmix[j_idx], gs, g_shifts, g_lcg_m, g_lcg_c, pr, gh_nz=gnz)
-                if unil not in (u1, u2) and (u1 == u2 or u1 != u2):
+                if unil not in (u1, u2) and (not has_dom2 or u1 != u2):
                     break
             g_salts.append(gs); g_nzs.append(gnz)
             kj = rand_safe(1_000_001, pr - 2)
@@ -2117,10 +2512,12 @@ def compile_polymorphic_vm(
         "jk_m1": rng.randint(19, 123) * 2 + 1, "jk_inc": rand_safe(1025, 65000), "jk_nz": rand_safe(1025, 65000),
         "rp_states": rp_states, "rp_branch_order": rp_branch_order,
         "st_fetch": loop_states[0], "st_disp_lo": loop_states[1], "st_disp_hi": loop_states[2], "st_exec": loop_states[3],
+        "vst_mul": rand_lcg_mul4(), "vst_inc": rand_lcg_odd(), "vst_shr": rng.choice((11, 12, 14, 15, 16, 17)),
+        "tag_lcg_m": rand_lcg_mul4(), "im_lcg_m": rand_lcg_mul4(), "im_lcg_c": rand_lcg_odd(),
         "sh1": s2_shifts[0], "sh2": s2_shifts[1], "sh3": s2_shifts[2],
-        "lcg_mul": rng.randint(275_001, 485_000) * 4 + 1, "lcg_inc": rng.randint(250_000_001, 700_000_000) * 2 + 1,
+        "lcg_mul": rand_lcg_mul4(), "lcg_inc": rand_lcg_odd(),
         "psh1": perm_shifts[0], "psh2": perm_shifts[1], "psh3": perm_shifts[2],
-        "plcg_m": rng.randint(275_001, 485_000) * 4 + 1, "plcg_c": rng.randint(250_000_001, 700_000_000) * 2 + 1,
+        "plcg_m": rand_lcg_mul4(), "plcg_c": rand_lcg_odd(),
         "perm_m1": rng.randint(100_001, 450_000) * 2 + 1, "perm_nz": rng.randint(100_000_001, 450_000_000) * 2 + 1,
         "inv_lmul": rand_safe(150_001, 950_000), "rp_lmul1": rand_safe(50_001, 650_000), "rp_lmul2": rand_safe(50_001, 650_000),
         "q_m1": rng.randint(60_001, 480_000) * 2 + 1, "q_m2": rng.randint(60_001, 480_000) * 2 + 1,
@@ -2144,28 +2541,16 @@ def compile_polymorphic_vm(
 
     stage2_blob, minified_rt, _, _, _ = bridge.compile_stage2_vmify(clean_source, rel_path, s2_seed, s2_cfg)
     uses_err = "__UPV_ERR__" in minified_rt
-    num_sponge_funcs = (25 if uses_err else 24) if is_luau else (15 if uses_err else 14)
+    num_sponge_funcs = (27 if uses_err else 26) if is_luau else (15 if uses_err else 14)
 
     g_tuple = (g_env_shares[0], g_env_shares[1], g_env_shares[2], g_env_shares[3])
-    pre_game_s, untampered_key4 = compute_untampered_sponge128(
+    _, untampered_key4 = compute_untampered_sponge128(
         iv0=iv0, iv1=iv1, iv2=iv2, iv3=iv3, num_funcs=num_sponge_funcs,
         behav=behav, can_val=can_val, can_mul=can_mul, stack_val=stack_val, stack_mul=stack_mul,
         beh_vec=beh_expected, w_cclosure=w_cclosure, sp_m1=sp_m1, sp_m2=sp_m2,
         sp_idx_m1=sp_idx_m1, sp_idx_m2=sp_idx_m2, g_shares=g_tuple,
     )
     k0_u, k1_u, k2_u, k3_u = untampered_key4
-
-    enc_dom1, mac_dom1 = ([], 1)
-    enc_dom2, mac_dom2 = ([], 2)
-    if has_dom1 and dom_profile_1 is not None:
-        enc_dom1, mac_dom1 = encrypt_game_dom_blob(
-            dom_profile_1[1], target_g1, EXPECTED_RB_SIG, (pre_game_s[0] ^ pre_game_s[1]) & 0xFFFFFFFF, dom_arx1, dom_arx2
-        )
-    if has_dom2 and dom_profile_2 is not None:
-        enc_dom2, mac_dom2 = encrypt_game_dom_blob(
-            dom_profile_2[1], target_g2, EXPECTED_RB_SIG, (pre_game_s[2] ^ pre_game_s[3]) & 0xFFFFFFFF, dom_arx1, dom_arx2
-        )
-
     gm_mix = arx128_step(g_tuple[0], g_tuple[1], g_tuple[2], g_tuple[3], 0x5851F42D, sp_m1, sp_m2)
 
     raw_probe_bytes = ("\0".join(PROBE_SYMBOLS) + "\0").encode("utf-8")
@@ -2314,11 +2699,13 @@ def compile_polymorphic_vm(
     unified_b85 = base85_encode(unified_ciphertext, alpha85)
     b85_slices = _slice_base85_random_segments(unified_b85, rng)
 
+    s1_shuf_m = rand_lcg_mul4()
+    s1_shuf_c = rand_lcg_odd()
     n_slices = len(b85_slices)
     dyn_order = list(range(n_slices))
     sh_st = (k1_u ^ k3_u) & 0xFFFFFFFF or 0x5A17C3E9
     for idx_sl in range(n_slices - 1, 0, -1):
-        sh_st = (sh_st * 1664525 + 1013904223) % 4294967296
+        sh_st = (sh_st * s1_shuf_m + s1_shuf_c) % 4294967296
         j_sl = sh_st % (idx_sl + 1)
         dyn_order[idx_sl], dyn_order[j_sl] = dyn_order[j_sl], dyn_order[idx_sl]
     stored_slices = [""] * n_slices
@@ -2327,13 +2714,13 @@ def compile_polymorphic_vm(
 
     idgen = IdentifierGenerator(rng)
     L = idgen
-    v_bxor, v_band, v_lshift, v_rshift = L.alloc(), L.alloc(), L.alloc(), L.alloc()
+    v_bxor, v_band, v_bor, v_lshift, v_rshift = L.alloc(), L.alloc(), L.alloc(), L.alloc(), L.alloc()
     v_byte, v_char, v_sub, v_gsub = L.alloc(), L.alloc(), L.alloc(), L.alloc()
     v_pcall, v_type, v_tonum, v_sel, v_unpack = L.alloc(), L.alloc(), L.alloc(), L.alloc(), L.alloc()
     v_dbginfo, v_isyield, v_mflr, v_err = L.alloc(), L.alloc(), L.alloc(), L.alloc()
     v_smt, v_gmt, v_rset, v_rget = L.alloc(), L.alloc(), L.alloc(), L.alloc()
     v_getfenv, v_setfenv, v_env = L.alloc(), L.alloc(), L.alloc()
-    v_bcreate, v_bru8, v_bwu8, v_bru32 = L.alloc(), L.alloc(), L.alloc(), L.alloc()
+    v_bcreate, v_bru8, v_bwu8, v_bru32, v_bwu32 = L.alloc(), L.alloc(), L.alloc(), L.alloc(), L.alloc()
     v_str_lib, v_tbl_lib, v_args = L.alloc(), L.alloc(), L.alloc()
     v_st, v_ctx, v_anchor = L.alloc(), L.alloc(), L.alloc()
     b_t1, b_t2, b_t3, b_t4, b_t5, b_t6, b_t7, b_t8 = (L.alloc() for _ in range(8))
@@ -2344,8 +2731,8 @@ def compile_polymorphic_vm(
         "__UPV_ERR__": v_err, "__UPV_UNPACK__": v_unpack, "__UPV_GETFENV__": v_getfenv,
         "__UPV_SETFENV__": v_setfenv, "__UPV_ENV__": v_env, "__UPV_BCREATE__": v_bcreate,
         "__UPV_BRU8__": v_bru8, "__UPV_BWU8__": v_bwu8, "__UPV_BRU32__": v_bru32,
-        "__UPV_CHAR__": v_char, "__UPV_TYPE__": v_type, "__UPV_DINFO__": v_dbginfo,
-        "__UPV_SMT__": v_smt,
+        "__UPV_BWU32__": v_bwu32, "__UPV_BOR__": v_bor, "__UPV_CHAR__": v_char,
+        "__UPV_TYPE__": v_type, "__UPV_DINFO__": v_dbginfo, "__UPV_SMT__": v_smt,
     }
     for ph, ov in upv_map.items():
         minified_rt = minified_rt.replace(ph, ov)
@@ -2358,8 +2745,10 @@ def compile_polymorphic_vm(
 
     if is_luau:
         iife_pairs = [
-            (v_bxor, "bit32.bxor"), (v_band, "bit32.band"), (v_lshift, "bit32.lshift"), (v_rshift, "bit32.rshift"),
-            (v_bcreate, "buffer.create"), (v_bru8, "buffer.readu8"), (v_bwu8, "buffer.writeu8"), (v_bru32, "buffer.readu32"),
+            (v_bxor, "bit32.bxor"), (v_band, "bit32.band"), (v_bor, "bit32.bor"),
+            (v_lshift, "bit32.lshift"), (v_rshift, "bit32.rshift"),
+            (v_bcreate, "buffer.create"), (v_bru8, "buffer.readu8"), (v_bwu8, "buffer.writeu8"),
+            (v_bru32, "buffer.readu32"), (v_bwu32, "buffer.writeu32"),
             (v_byte, "string.byte"), (v_char, "string.char"), (v_sub, "string.sub"), (v_gsub, "string.gsub"),
             (v_pcall, "pcall"), (v_type, "type"), (v_tonum, "tonumber"), (v_sel, "select"), (v_unpack, "unpack or table.unpack"),
             (v_dbginfo, "debug and debug.info"), (v_isyield, "coroutine and coroutine.isyieldable"), (v_mflr, "math.floor"),
@@ -2368,7 +2757,8 @@ def compile_polymorphic_vm(
         ]
     else:
         iife_pairs = [
-            (v_bxor, "bit32 and bit32.bxor"), (v_band, "bit32 and bit32.band"), (v_lshift, "bit32 and bit32.lshift"), (v_rshift, "bit32 and bit32.rshift"),
+            (v_bxor, "bit32 and bit32.bxor"), (v_band, "bit32 and bit32.band"), (v_bor, "bit32 and bit32.bor"),
+            (v_lshift, "bit32 and bit32.lshift"), (v_rshift, "bit32 and bit32.rshift"),
             (v_byte, "string.byte"), (v_char, "string.char"), (v_sub, "string.sub"), (v_gsub, "string.gsub"),
             (v_pcall, "pcall"), (v_type, "type"), (v_tonum, "tonumber"), (v_sel, "select"), (v_unpack, "unpack or table.unpack"),
             (v_dbginfo, "debug and debug.info"), (v_isyield, "coroutine and coroutine.isyieldable"), (v_mflr, "math and math.floor"),
@@ -2392,11 +2782,14 @@ def compile_polymorphic_vm(
             f"if {b_t5}~={b_t6} then {b_r}={b_r}+{b_k} end;{b_t3}=({b_t3}-{b_t5})/2;{b_t4}=({b_t4}-{b_t6})/2;{b_k}={b_k}*2 end;"
             f"{b_t2}[{b_j}]={b_r} end end;"
             f"{v_bxor}=function({b_i},{b_j}){b_i}={v_mflr}({b_i}%4294967296);{b_j}={v_mflr}({b_j}%4294967296);"
-            f"local {b_r},{b_k}=0,1;while {b_i}>0 or {b_j}>0 do local {b_t3},{b_t4}={b_i}%256,{b_j}%256;"
+            f"local {b_r},{b_k}=0,1;"
+            f"while {b_i}>0 or {b_j}>0 do local {b_t3},{b_t4}={b_i}%256,{b_j}%256;"
             f"{b_r}={b_r}+{b_t1}[{b_t3}][{b_t4}]*{b_k};{b_i}=({b_i}-{b_t3})/256;{b_j}=({b_j}-{b_t4})/256;{b_k}={b_k}*256 end;return {b_r} end;"
             f"{v_band}=function({b_i},{b_j}){b_i}={v_mflr}({b_i}%4294967296);{b_j}={v_mflr}({b_j}%4294967296);return(({b_i}+{b_j})-{v_bxor}({b_i},{b_j}))/2 end;"
+            f"{v_bor}=function({b_i},{b_j}){b_i}={v_mflr}({b_i}%4294967296);{b_j}={v_mflr}({b_j}%4294967296);return({b_i}+{b_j})-{v_band}({b_i},{b_j})end;"
             f"{v_lshift}=function({b_i},{b_j})return({v_mflr}({b_i}%4294967296)*(2^{b_j}))%4294967296 end;"
             f"{v_rshift}=function({b_i},{b_j})return {v_mflr}({v_mflr}({b_i}%4294967296)/(2^{b_j}))end;end;"
+            f"if not {v_bor} then {v_bor}=function({b_i},{b_j}){b_i}={v_mflr}({b_i}%4294967296);{b_j}={v_mflr}({b_j}%4294967296);return({b_i}+{b_j})-{v_band}({b_i},{b_j})end end;"
         )
 
     probe_nums_str = "{" + ",".join(str(x) for x in enc_probe_nums) + "}"
@@ -2406,8 +2799,8 @@ def compile_polymorphic_vm(
     yip_list_str = (
         f"{{{v_type},{v_pcall},{v_byte},{v_char},{v_sub},{v_gsub},{v_tonum},{v_sel},{v_unpack},"
         f"{v_smt},{v_gmt},{v_rset},{v_rget},{v_mflr}{err_item},"
-        f"{v_bxor},{v_band},{v_lshift},{v_rshift},{v_dbginfo},{v_isyield},"
-        f"{v_bcreate},{v_bru8},{v_bwu8},{v_bru32}}}"
+        f"{v_bxor},{v_band},{v_bor},{v_lshift},{v_rshift},{v_dbginfo},{v_isyield},"
+        f"{v_bcreate},{v_bru8},{v_bwu8},{v_bru32},{v_bwu32}}}"
         if is_luau
         else f"{{{v_type},{v_pcall},{v_byte},{v_char},{v_sub},{v_gsub},{v_tonum},{v_sel},{v_unpack},"
         f"{v_smt},{v_gmt},{v_rset},{v_rget},{v_mflr}{err_item}}}"
@@ -2423,10 +2816,10 @@ def compile_polymorphic_vm(
         f"local {L['slq']},{L['slqf']},{L['xq']}={v_char}(115,108),{v_char}(115,108,102),{v_char}(120);"
         f"{v_pcall}({v_gsub},{L['xq']},{L['xq']},function()"
         f"local {L['q1']},{L['u1']}={b_t2}(1,{L['slq']});local {L['q2']},{L['u2']}={b_t2}(2,{L['slq']});local {L['q3']},{L['u3']}={b_t2}(3,{L['slq']});local {L['q4']},{L['u4']},{L['f4']}={b_t2}(4,{L['slqf']});"
-        f"if {v_type}({L['q1']})=={v_type}({L['slq']})and not(#{L['q1']}==3 and {v_byte}({L['q1']},1)==91 and {v_byte}({L['q1']},2)==67 and {v_byte}({L['q1']},3)==93)and {v_type}({L['u1']})=={v_type}(1)and {L['u1']}>=1 then {b_t7}={b_t7}+{L['u1']}*{st_w1} end;"
+        f"if {v_type}({L['q1']})=={v_type}({L['slq']})and not(#{L['q1']}==3 and {v_byte}({L['q1']},1)==91 and {v_byte}({L['q1']},2)==67 and {v_byte}({L['q1']},3)==93)and {v_type}({L['u1']})=={v_type}(1)and {v_type}({L['u4']})=={v_type}(1)and {L['u1']}>=1 then {b_t7}={b_t7}+(1+(({L['u1']}-{L['u4']})%65536))*{st_w1} end;"
         f"if {v_type}({L['q2']})=={v_type}({L['slq']})and #{L['q2']}==3 and {v_byte}({L['q2']},1)==91 and {v_byte}({L['q2']},2)==67 and {L['u2']}==-1 then {b_t7}={b_t7}+{st_w2} end;"
         f"if {v_type}({L['q3']})=={v_type}({L['slq']})and #{L['q3']}==3 and {v_byte}({L['q3']},1)==91 and {v_byte}({L['q3']},2)==67 and {L['u3']}==-1 then {b_t7}={b_t7}+{st_w3} end;"
-        f"if {v_type}({L['q4']})=={v_type}({L['slq']})and not(#{L['q4']}==3 and {v_byte}({L['q4']},1)==91 and {v_byte}({L['q4']},2)==67 and {v_byte}({L['q4']},3)==93)and {v_type}({L['u4']})=={v_type}(1)and {L['u4']}>=1 and {L['f4']}~=nil and {L['f4']}=={L['ofn']} then {b_t7}={b_t7}+{L['u4']}*{st_w4} end;"
+        f"if {v_type}({L['q4']})=={v_type}({L['slq']})and not(#{L['q4']}==3 and {v_byte}({L['q4']},1)==91 and {v_byte}({L['q4']},2)==67 and {v_byte}({L['q4']},3)==93)and {v_type}({L['u4']})=={v_type}(1)and {v_type}({L['u1']})=={v_type}(1)and {L['u4']}>=1 and {L['f4']}~=nil and {L['f4']}=={L['ofn']} then {b_t7}={b_t7}+(1+(({L['u4']}-{L['u1']})%65536))*{st_w4} end;"
         f"return {L['xq']} end)end;"
         if is_luau
         else f"local {b_k},{b_t7}=0,0;"
@@ -2451,7 +2844,6 @@ def compile_polymorphic_vm(
             rurl_qs = urllib.parse.parse_qs(parsed_rurl.query, keep_blank_values=True)
             hub_tok = rurl_qs.get("t", [""])[0]
             tok_key32 = cf_djb2_u32(hub_tok)
-            q_seed32 = (tok_key32 ^ 0x9E3779B9) & 0xFFFFFFFF or 0x6D2B79F5
             sep_ord = 38 if "?" in remote_key_url else 63
             r_xor = rng.randint(19, 249); r_step = rng.randint(3, 121) * 2 + 1
             enc_rurl = [((b ^ r_xor) + (idx + 1) * r_step) & 0xFF for idx, b in enumerate(remote_key_url.encode("utf-8"))]
@@ -2462,68 +2854,144 @@ def compile_polymorphic_vm(
                 f"for i=1,#{L['ru']} do {L['rb_ch']}[i]={v_bxor}(({L['ru']}[i]-i*{r_step})%256,{r_xor}) end;"
                 f"local {L['rn']}={v_char}({v_unpack}({L['rb_ch']},1,#{L['rb_ch']}));"
                 f"local function {L['djb']}(s)local h=5381;for i=1,#s do h=(h*33+{v_byte}(s,i))%4294967296 end;return h end;"
-                f"local function {L['xlcg']}(x,a)if x==0 then x=1831565813 end;x={v_bxor}(x,{v_lshift}(x,13));x={v_bxor}(x,{v_rshift}(x,17));x={v_bxor}(x,{v_lshift}(x,5));return(x*1664525+a+1013904223)%4294967296 end;"
                 f"local function {L['hx8']}(v)local c={{}};for i=8,1,-1 do local d=v%16;v=(v-d)/16;c[i]=d<10 and(48+d)or(87+d)end;return {v_char}({v_unpack}(c,1,8))end;"
+                f"local function {L['mulm']}(a,b)"
+                f"local t={{}};for i=1,32 do t[i]=0 end;"
+                f"for i=1,16 do local ai=a[i];if ai~=0 then for j=1,16 do local k=i+j-1;t[k]=t[k]+ai*b[j]end end end;"
+                f"local cy=0;for i=1,32 do local v=t[i]+cy;local m=v%65536;t[i]=m;cy=(v-m)/65536 end;"
+                f"local r={{}};cy=0;for i=1,16 do local v=t[i]+t[i+16]*{DH_C}+cy;local m=v%65536;r[i]=m;cy=(v-m)/65536 end;"
+                f"while cy>0 do local v=r[1]+cy*{DH_C};local m=v%65536;r[1]=m;cy=(v-m)/65536;local k=2;"
+                f"while cy>0 and k<=16 do local vk=r[k]+cy;local mk=vk%65536;r[k]=mk;cy=(vk-mk)/65536;k=k+1 end end;"
+                f"local chk,u={DH_C},{{}};for i=1,16 do local v=r[i]+chk;local m=v%65536;u[i]=m;chk=(v-m)/65536 end;"
+                f"return chk>0 and u or r end;"
+                f"local function {L['mexp']}(bs,ex)"
+                f"local b,rs={{}},{{1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}};for i=1,16 do b[i]=bs[i]end;"
+                f"for i=1,#ex do local w=ex[i];for _=1,16 do local o=w%2;w=(w-o)/2;if o==1 then rs={L['mulm']}(rs,b)end;b={L['mulm']}(b,b)end end;"
+                f"return rs end;"
                 f"local {L['hws']},ghw,ohw,rhw=0,{b_r}[{b_t1}[46]],false,nil;"
                 f"if {v_type}(ghw)=={v_type}({v_pcall})then ohw,rhw={v_pcall}(ghw) else ohw,rhw={v_pcall}(function()local a={L['gobj']}[{b_t1}[40]]({L['gobj']},{b_t1}[47]);return a[{b_t1}[48]](a)end)end;"
                 f"if ohw and {v_type}(rhw)=={v_type}({L['rn']})and #rhw>0 then {L['hws']}={L['djb']}(rhw)end;"
-                f"local fts,ent={b_r}[{b_t1}[49]],{nonce_salt};"
-                f"if {v_type}(fts)=={v_type}({v_pcall})then local o,s={v_pcall}(fts,{{}});if o and {v_type}(s)=={v_type}({L['rn']})then ent={v_bxor}(ent,{L['djb']}(s))end end;"
+                f"local fts,ep1,ep2={b_r}[{b_t1}[49]],{nonce_salt},2654435769;"
+                f"if {v_type}(fts)=={v_type}({v_pcall})then local o1,s1={v_pcall}(fts,{{}});local o2,s2={v_pcall}(fts,{{}});"
+                f"if o1 and {v_type}(s1)=={v_type}({L['rn']})then ep1={v_bxor}(ep1,{L['djb']}(s1))end;"
+                f"if o2 and {v_type}(s2)=={v_type}({L['rn']})then ep2={v_bxor}(ep2,{L['djb']}(s2))end end;"
                 f"local clk=0;if {v_type}({b_r}[{b_t1}[38]])=={v_type}({v_ctx})and {v_type}({b_r}[{b_t1}[38]][{b_t1}[39]])=={v_type}({v_pcall})then local o,c={v_pcall}({b_r}[{b_t1}[38]][{b_t1}[39]]);if o and {v_type}(c)=={v_type}(1)then clk={v_mflr}((c*1000000000)%4294967296)end end;"
-                f"local nnc={L['xlcg']}({v_bxor}(ent,{L['rb_sig']}),clk);if nnc==0 then nnc=1511506921 end;"
-                f"local qm={L['xlcg']}({L['xlcg']}({q_seed32},{L['hws']}),{tok_key32});"
-                f"local en={v_bxor}(nnc,qm);"
-                f"local qurl={L['rn']}..{v_char}({sep_ord},110,61)..{L['hx8']}(en)..{v_char}(38,104,61)..{L['hx8']}({L['hws']});"
+                f"local e0,e1,e2,e3={L['arx']}(ep1,ep2,{L['rb_sig']},{v_bxor}({L['hws']},clk),{eff_build_id},1664525,1013907);"
+                f"e0,e1,e2,e3={L['arx']}(e0,e1,e2,e3,{v_bxor}(clk,ep1),1664525,1013907);"
+                f"local al={{{v_band}(e0,65534),{v_rshift}(e0,16),{v_band}(e1,65535),{v_rshift}(e1,16),{v_band}(e2,65535),{v_rshift}(e2,16),{v_band}(e3,65535),{v_bor}({v_rshift}(e3,16),32768)}};"
+                f"local ap={L['mexp']}({{2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}},al);"
+                f"local ahc,ak={{}},0;for i=16,1,-1 do local v=ap[i];for j=4,1,-1 do local d=v%16;v=(v-d)/16;ahc[ak+j]=d<10 and(48+d)or(87+d)end;ak=ak+4 end;"
+                f"local ahx=({v_char}({v_unpack}(ahc,1,32)))..({v_char}({v_unpack}(ahc,33,64)));"
+                f"local qurl={L['rn']}..{v_char}({sep_ord},98,61)..{L['hx8']}({eff_build_id})..{v_char}(38,97,61)..ahx..{v_char}(38,104,61)..{L['hx8']}({L['hws']});"
                 f"local okh,rh={v_pcall}(function()return {L['gobj']}[{b_t1}[43]]({L['gobj']},qurl)end);"
-                f"if okh and {v_type}(rh)=={v_type}({L['rn']})then local cw={v_tonum}(rh);"
-                f"if {v_type}(cw)=={v_type}(1)then cw={v_mflr}(cw%4294967296);"
-                f"local st={v_bxor}(nnc,{v_bxor}({tok_key32},2772213271));if st==0 then st=1831565813 end;"
-                f"local rks={{}};"
-                f"st={L['xlcg']}(st,{L['hws']});rks[1]={v_band}({v_bxor}(st,{v_rshift}(st,16)),65535);"
-                f"st={L['xlcg']}(st,nnc);rks[2]={v_band}({v_bxor}(st,{v_rshift}(st,16)),65535);"
-                f"st={L['xlcg']}(st,{tok_key32});rks[3]={v_band}({v_bxor}(st,{v_rshift}(st,16)),65535);"
-                f"st={L['xlcg']}(st,{v_bxor}({L['hws']},nnc));rks[4]={v_band}({v_bxor}(st,{v_rshift}(st,16)),65535);"
-                f"local Lf,Rf={v_rshift}(cw,16),{v_band}(cw,65535);"
-                f"for ri=4,1,-1 do local x,rk=Lf,rks[ri];local u=({v_bxor}(x,rk)*40503+29713)%4294967296;local v=((x+rk)*25165+17)%65536;"
-                f"local f16={v_band}({v_bxor}({v_bxor}({v_rshift}(u,9),u),v),65535);Lf,Rf={v_band}({v_bxor}(Rf,f16),65535),Lf end;"
-                f"{L['rem_s']}={v_lshift}(Lf,16)+Rf end end;end;"
+                f"if okh and {v_type}(rh)=={v_type}({L['rn']})and #rh==84 and {v_byte}(rh,1)==48 and({v_byte}(rh,2)==120 or {v_byte}(rh,2)==88)and {v_byte}(rh,67)==58 and {v_byte}(rh,76)==58 then "
+                f"local function phx(s,p,n)local v=0;for i=p,p+n-1 do local c={v_byte}(s,i);local d=(c>=48 and c<=57)and(c-48)or((c>=97 and c<=102)and(c-87)or((c>=65 and c<=70)and(c-55)or -1));if d<0 then return nil end;v=v*16+d end;return v end;"
+                f"local bl,bok={{}},true;for i=1,16 do local w=phx(rh,67-i*4,4);if not w then bok=false;break end;bl[i]=w end;"
+                f"local cw,mw=phx(rh,68,8),phx(rh,77,8);"
+                f"if bok and cw and mw then local hsum,hmax=0,true;for i=2,16 do hsum=hsum+bl[i];if bl[i]~=65535 then hmax=false end end;"
+                f"if (bl[1]>=2 or hsum>0)and not(hmax and bl[1]>=29422)then local sl={L['mexp']}(bl,al);for i=1,8 do al[i]=0 end;"
+                f"local ssum=0;for i=2,16 do ssum=ssum+sl[i]end;"
+                f"if sl[1]>=2 or ssum>0 then "
+                f"local k0,k1,k2,k3={v_bxor}(sl[1]+sl[2]*65536,sl[9]+sl[10]*65536),{v_bxor}(sl[3]+sl[4]*65536,sl[11]+sl[12]*65536),{v_bxor}(sl[5]+sl[6]*65536,sl[13]+sl[14]*65536),{v_bxor}(sl[7]+sl[8]*65536,sl[15]+sl[16]*65536);"
+                f"for i=1,16 do sl[i]=0 end;"
+                f"k0,k1,k2,k3={L['arx']}(k0,k1,k2,k3,ap[1]+ap[2]*65536,1664525,1013907);"
+                f"k0,k1,k2,k3={L['arx']}(k0,k1,k2,k3,bl[1]+bl[2]*65536,1664525,1013907);"
+                f"k0,k1,k2,k3={L['arx']}(k0,k1,k2,k3,{L['hws']},1664525,1013907);"
+                f"k0,k1,k2,k3={L['arx']}(k0,k1,k2,k3,{eff_build_id ^ tok_key32},1664525,1013907);"
+                f"local ks={v_bxor}((k0+k2)%4294967296,{v_bxor}(k1,{v_rshift}(k3,9)));"
+                f"local m0,m1,m2,m3={L['arx']}(k0,k1,k2,k3,{v_bxor}(cw,2772213271),1664525,1013907);"
+                f"local em={v_bxor}((m0+m3)%4294967296,{v_bxor}(m1,{v_rshift}(m2,11)));"
+                f"if em==mw then {L['rem_s']}={v_bxor}(cw,ks)end end end end end;"
+                f"for i=1,8 do al[i]=0 end;end;"
             )
 
+        dom_quorum_lua = "local psel=0;"
+        if has_dom1:
+            n1 = len(dom1_tags)
+            t1_tags_str = "{" + ",".join(str(x) for x in dom1_tags) + "}"
+            s1_strs = ["{" + ",".join(str(x) for x in arr) + "}" for arr in dom1_shares_3]
+            if has_dom2:
+                n2 = len(dom2_tags)
+                t2_tags_str = "{" + ",".join(str(x) for x in dom2_tags) + "}"
+                s2_strs = ["{" + ",".join(str(x) for x in arr) + "}" for arr in dom2_shares_3]
+                sst_init = f"local sst={{{{}},{{}},{{}},{{}},{{}},{t2_tags_str},{s2_strs[0]},{s2_strs[1]},{s2_strs[2]}}};"
+                sst_match = (
+                    f"for ix=1,{n2} do if h0==sst[6][ix]and not sst[5][ix]then sst[5][ix]=true;local n=#sst[1]+1;sst[1][n]=ix;"
+                    f"sst[2][n]=(sst[7][ix]+(h1%{PRIME_P}))%{PRIME_P};sst[3][n]=(sst[8][ix]+(h2%{PRIME_P2}))%{PRIME_P2};sst[4][n]=(sst[9][ix]+(h3%{PRIME_P3}))%{PRIME_P3} end end;"
+                )
+                sel_tail = (
+                    f"if #pst[1]>0 and #pst[1]>=#sst[1]then psel=1;d1,d2,d3=lag0(pst[1],pst[2],#pst[1],{PRIME_P}),lag0(pst[1],pst[3],#pst[1],{PRIME_P2}),lag0(pst[1],pst[4],#pst[1],{PRIME_P3}) "
+                    f"elseif #sst[1]>0 then psel=2;d1,d2,d3=lag0(sst[1],sst[2],#sst[1],{PRIME_P}),lag0(sst[1],sst[3],#sst[1],{PRIME_P2}),lag0(sst[1],sst[4],#sst[1],{PRIME_P3}) end "
+                )
+            else:
+                sst_init = ""
+                sst_match = ""
+                sel_tail = f"if #pst[1]>0 then psel=1;d1,d2,d3=lag0(pst[1],pst[2],#pst[1],{PRIME_P}),lag0(pst[1],pst[3],#pst[1],{PRIME_P2}),lag0(pst[1],pst[4],#pst[1],{PRIME_P3}) end "
+
+            dom_quorum_lua += (
+                f"do local pst={{{{}},{{}},{{}},{{}},{{}},{t1_tags_str},{s1_strs[0]},{s1_strs[1]},{s1_strs[2]}}};{sst_init}"
+                f"local vcnt=0;"
+                f"local function scn(nd,rid,dp)"
+                f"if not nd or dp>3 or vcnt>=256 then return end;"
+                f"local okk,ks={v_pcall}(function()return nd[{b_t1}[50]](nd)end);"
+                f"if not okk or {v_type}(ks)~={v_type}({v_ctx})then return end;"
+                f"for ki=1,#ks do local ch=ks[ki];"
+                f"if ch~=nil and {v_type}(ch)=={b_t1}[16]then "
+                f"local tok=true;if {L['f_to']}~=nil then local ot,rt={v_pcall}({L['f_to']},ch);if not ot or rt~={b_t1}[19]then tok=false end end;"
+                f"if tok then local oc,cn={v_pcall}(function()return ch[{b_t1}[20]]end);local on,nm={v_pcall}(function()return ch[{b_t1}[44]]end);"
+                f"if oc and on and {v_type}(cn)=={v_type}({b_t1}[1])and {v_type}(nm)=={v_type}({b_t1}[1])then local hc=sh24(cn);"
+                f"if hc=={CLS_FOLDER_H24} or hc=={CLS_MODSCR_H24} or hc=={CLS_CONFIG_H24} then "
+                f"vcnt=vcnt+1;local hn=sh24(nm);"
+                f"local i0,i1,i2,i3=(gl+rid)%4294967296,(gh_i*65537+hc)%4294967296,(hn*257+(hc%251))%4294967296,{L['rb_sig']};"
+                f"local a0,a1,a2,a3={L['arx']}(i0,i1,i2,i3,{v_bxor}(hn,{dom_salt}),{dom_arx1},{dom_arx2});"
+                f"a0,a1,a2,a3={L['arx']}(a0,a1,a2,a3,{v_bxor}(gl,{v_bxor}(gh_i,rid)),{dom_arx1},{dom_arx2});"
+                f"local h0,h1,h2,h3={v_bxor}(a0,i0),{v_bxor}(a1,i1),{v_bxor}(a2,i2),{v_bxor}(a3,i3);"
+                f"for ix=1,{n1} do if h0==pst[6][ix]and not pst[5][ix]then pst[5][ix]=true;local n=#pst[1]+1;pst[1][n]=ix;"
+                f"pst[2][n]=(pst[7][ix]+(h1%{PRIME_P}))%{PRIME_P};pst[3][n]=(pst[8][ix]+(h2%{PRIME_P2}))%{PRIME_P2};pst[4][n]=(pst[9][ix]+(h3%{PRIME_P3}))%{PRIME_P3} end end;"
+                f"{sst_match}"
+                f"if dp<3 and vcnt<256 then scn(ch,rid,dp+1)end "
+                f"end end end end end end;"
+                f"scn(rs,{dom_r_id},1);scn({L['wobj']},{dom_w_id},1);"
+                f"{sel_tail}end;"
+            )
+
+        game_props_lua = ""
+        if game_props or game_props_2:
+            def _emit_prop_eval(plist: Optional[Sequence[Tuple[str, List[str], str]]], dst_var: str) -> str:
+                if not plist:
+                    return f"{dst_var}=0;"
+                p_xor = rng.randint(17, 251); p_step = rng.randint(3, 119) * 2 + 1
+                step_lines = [
+                    f"do local s0,s1,s2,s3={0x243F6A88 ^ prop_salt},{L['rb_sig']},2242054355,320440878;"
+                    f"local fts={b_r}[{b_t1}[49]];"
+                ]
+                for p_idx, (rkind, pparts, _) in enumerate(plist):
+                    root_expr = L["gobj"] if rkind == "G" else (L["wobj"] if rkind == "W" else "rs")
+                    raw_p = ("\0".join(pparts) + "\0").encode("utf-8")
+                    enc_p = [((b ^ p_xor) + (k + 1) * p_step) & 0xFF for k, b in enumerate(raw_p)]
+                    enc_p_str = "{" + ",".join(str(x) for x in enc_p) + "}"
+                    step_lines.append(
+                        f"do local ea,eb,en,ks={enc_p_str},{{}},0,{{}};"
+                        f"for ki=1,#ea do local r={v_bxor}((ea[ki]-ki*{p_step})%256,{p_xor});"
+                        f"if r==0 then ks[#ks+1]={v_char}({v_unpack}(eb,1,en));eb,en={{}},0 else en=en+1;eb[en]=r end end;"
+                        f"local okp,pv={v_pcall}(function()local c={root_expr};for i=1,#ks do c=c[ks[i]]end;return c end);"
+                        f"local hv=0;if okp and pv~=nil then local sv=({v_type}(pv)=={v_type}(1)and pv=={v_mflr}(pv))and(fts and fts({v_mflr}(pv))or {v_char}())or(fts and fts(pv)or {v_char}());"
+                        f"hv=5381;for i=1,#sv do hv=(hv*33+{v_byte}(sv,i))%4294967296 end end;"
+                        f"s0,s1,s2,s3={L['arx']}(s0,s1,s2,s3,{v_bxor}(hv,{((p_idx + 1) * 0x9E3779B1) & 0xFFFFFFFF}),{dom_arx1},{dom_arx2})end;"
+                    )
+                step_lines.append(f"{dst_var}={v_bxor}({v_bxor}(s0,s2),{v_bxor}(({v_lshift}(s1,7)+{v_rshift}(s1,25))%4294967296,{v_rshift}(s3,5)))end;")
+                return "".join(step_lines)
+
+            sel_prop_expr = "(psel==1)and psg1 or(psel==2 and psg2 or((psg2~=0 and {gid}=={tg2})and psg2 or psg1))".format(
+                gid=L["gid"], tg2=target_g2
+            )
+            game_props_lua = f"local psg1,psg2=0,0;{_emit_prop_eval(game_props, 'psg1')}{_emit_prop_eval(eff_props_2, 'psg2')}psig={sel_prop_expr};"
+
         guarded_remote_lua = (
-            f"if pns or sns then {remote_fetch_lua} end;"
-            if (remote_fetch_lua and (has_dom1 or has_dom2))
+            f"if psel~=0 then {remote_fetch_lua} end;"
+            if (remote_fetch_lua and has_dom1)
             else remote_fetch_lua
         )
-        dom_vars_init = "local pns,sns=nil,nil;" if (has_dom1 or has_dom2) else ""
-        dom_quorum_lua = dom_vars_init
-        if has_dom1:
-            e1_str = "{" + ",".join(str(x) for x in enc_dom1) + "}"
-            s1_strs = ["{" + ",".join(str(x) for x in arr) + "}" for arr in dom1_shares_3]
-            dom_quorum_lua += (
-                f"pns=dec_dn({e1_str},{mac_dom1},{v_bxor}({L['sp0']},{L['sp1']}));"
-                f"if pns then local px,y1,y2,y3={{}},{{}},{{}},{{}};local t1s,t2s,t3s={s1_strs[0]},{s1_strs[1]},{s1_strs[2]};"
-                f"for ix=1,#pns do local tk=pns[ix];local rt,nm={v_byte}(tk,1),{v_sub}(tk,3);"
-                f"local ch=fch(rt==87 and {L['wobj']} or rs,nm);"
-                f"if ch then local h=sh24(ch[{b_t1}[44]]);px[#px+1]=ix;"
-                f"y1[#y1+1]=(t1s[ix]+(h*{dom_m1}+{L['rb_sig']}+ix*{dom_m2})%{PRIME_P})%{PRIME_P};"
-                f"y2[#y2+1]=(t2s[ix]+(h*{dom_m1 + 17}+{L['rb_sig']}+ix*{dom_m2 + 29})%{PRIME_P2})%{PRIME_P2};"
-                f"y3[#y3+1]=(t3s[ix]+(h*{dom_m1 + 34}+{L['rb_sig']}+ix*{dom_m2 + 58})%{PRIME_P3})%{PRIME_P3} end end;"
-                f"d1,d2,d3=lag0(px,y1,#px,{PRIME_P}),lag0(px,y2,#px,{PRIME_P2}),lag0(px,y3,#px,{PRIME_P3}) end;"
-            )
-        if has_dom2:
-            e2_str = "{" + ",".join(str(x) for x in enc_dom2) + "}"
-            s2_strs = ["{" + ",".join(str(x) for x in arr) + "}" for arr in dom2_shares_3]
-            dom_quorum_lua += (
-                f"sns=dec_dn({e2_str},{mac_dom2},{v_bxor}({L['sp2']},{L['sp3']}));"
-                f"if sns then local sx,y1,y2,y3={{}},{{}},{{}},{{}};local t1s,t2s,t3s={s2_strs[0]},{s2_strs[1]},{s2_strs[2]};"
-                f"for ix=1,#sns do local tk=sns[ix];local rt,nm={v_byte}(tk,1),{v_sub}(tk,3);"
-                f"local ch=fch(rt==87 and {L['wobj']} or rs,nm);"
-                f"if ch then local h=sh24(ch[{b_t1}[44]]);sx[#sx+1]=ix;"
-                f"y1[#y1+1]=(t1s[ix]+(h*{dom_m1}+{L['rb_sig']}+(ix+8)*{dom_m2})%{PRIME_P})%{PRIME_P};"
-                f"y2[#y2+1]=(t2s[ix]+(h*{dom_m1 + 17}+{L['rb_sig']}+(ix+8)*{dom_m2 + 29})%{PRIME_P2})%{PRIME_P2};"
-                f"y3[#y3+1]=(t3s[ix]+(h*{dom_m1 + 34}+{L['rb_sig']}+(ix+8)*{dom_m2 + 58})%{PRIME_P3})%{PRIME_P3} end end;"
-                f"d1,d2,d3=lag0(sx,y1,#sx,{PRIME_P}),lag0(sx,y2,#sx,{PRIME_P2}),lag0(sx,y3,#sx,{PRIME_P3}) end;"
-            )
 
         poly_eval_lines = []
         for j_idx, pr in enumerate(GAME_PRIMES):
@@ -2540,10 +3008,11 @@ def compile_polymorphic_vm(
             )
 
         gid_read_expr = f"{v_tonum}({L['gobj']}[{b_t1}[23]])or 0" if game_ids else "0"
+        gid_guard_expr = f"({L['gid']}=={target_g1} or {L['gid']}=={target_g2})" if eff_gid_mode else "true"
         game_key_lua = (
             f"do local {L['gobj']},{L['wobj']},{L['f_to']}={b_r}[{b_t1}[15]],{b_r}[{b_t1}[17]],{b_r}[{b_t1}[18]];"
             f"local rb_ok=({v_type}({L['gobj']})=={b_t1}[16])and({v_type}({L['wobj']})=={b_t1}[16]);"
-            f"local {L['rb_sig']},{L['gid']},{L['rem_s']},d1,d2,d3=0,0,{v_bxor}(bvec,({b_t8}*65537+{b_t4}*257)%4294967296),0,0,0;"
+            f"local {L['rb_sig']},{L['gid']},{L['rem_s']},d1,d2,d3,psig=0,0,{v_bxor}(bvec,({b_t8}*65537+{b_t4}*257)%4294967296),0,0,0,0;"
             f"if rb_ok then {v_pcall}(function()"
             f"local cng,cnw={L['gobj']}[{b_t1}[20]],{L['wobj']}[{b_t1}[20]];"
             f"local function sh24(s)local h=5381;for i=1,#s do h=(h*33+{v_byte}(s,i))%16777216 end;return h end;"
@@ -2555,20 +3024,19 @@ def compile_polymorphic_vm(
             f"{L['gid']}={gid_read_expr};"
             f"{L['rb_sig']}={v_bxor}((hg*257+hw)%4294967296,((vrc*1021+vrs)*521+vkx*131+vmg*4099+vud*17)%4294967296);"
             f"local gl,gh_i={L['gid']}%67108864,{v_mflr}({L['gid']}/67108864)%134217728;"
-            f"local function dec_dn(eb,emac,smx)"
-            f"local a0,a1,a2,a3={L['arx']}(gl,gh_i,{L['rb_sig']},smx,2654435769,{dom_arx1},{dom_arx2});"
-            f"a0,a1,a2,a3={L['arx']}(a0,a1,a2,a3,{v_bxor}(gl,gh_i),{dom_arx1},{dom_arx2});"
-            f"local kr,kw,mc,out,cur,cn=0,0,5381,{{}},{{}},0;"
-            f"for i=1,#eb do if kr==0 then a0,a1,a2,a3={L['arx']}(a0,a1,a2,a3,i,{dom_arx1},{dom_arx2});kw={v_bxor}((a0+a2)%4294967296,{v_bxor}(a1,{v_rshift}(a3,9)));kr=4 end;"
-            f"local kb=kw%256;kw=(kw-kb)/256;kr=kr-1;local b={v_bxor}(eb[i],kb);mc=(mc*33+b)%4294967296;"
-            f"if b==0 then out[#out+1]={v_char}({v_unpack}(cur,1,cn));cur,cn={{}},0 else cn=cn+1;cur[cn]=b end end;"
-            f"if mc~=emac then return nil end;return out end;"
-            f"local function fch(pr,nm)if not pr or not nm then return nil end;local okf,ch={v_pcall}(function()return pr[{b_t1}[42]](pr,nm)end);if not okf or ch==nil or {v_type}(ch)~={b_t1}[16]then return nil end;local okn,rnm={v_pcall}(function()return ch[{b_t1}[44]]end);if not okn or rnm~=nm then return nil end;return ch end;"
             f"local function lag0(xs,ys,n,pr)local s=0;for j=1,n do local nm,dn,xj=1,1,xs[j];for m=1,n do if m~=j then nm=(nm*(pr-xs[m]))%pr;dn=(dn*((xj-xs[m])%pr))%pr end end;local iv,b,e=1,dn,pr-2;while e>0 do if e%2==1 then iv=(iv*b)%pr;e=e-1 end;b=(b*b)%pr;e=e/2 end;s=(s+(((ys[j]*nm)%pr)*iv)%pr)%pr end;return s end;"
-            f"local okrs,rs={v_pcall}(function()return {L['gobj']}[{b_t1}[40]]({L['gobj']},{b_t1}[41])end);if not okrs then rs=nil end;"
-            f"{dom_quorum_lua}{guarded_remote_lua}end)end;"
+            + (
+                f"local okrs,rs=false,nil;if {gid_guard_expr} then "
+                f"okrs,rs={v_pcall}(function()return {L['gobj']}[{b_t1}[40]]({L['gobj']},{b_t1}[41])end);if not okrs then rs=nil end;"
+                f"{dom_quorum_lua}{game_props_lua}{guarded_remote_lua}end;"
+                if (has_dom1 or game_props_lua or guarded_remote_lua)
+                else ""
+            )
+            + "end)end;"
             f"local rrot={v_rshift}({L['rem_s']},7)+{v_lshift}({v_band}({L['rem_s']},127),25);"
-            f"local dmix={{ {v_bxor}({L['rb_sig']},{v_bxor}(d1,{L['rem_s']})), {v_bxor}({L['rb_sig']},{v_bxor}(d2,rrot)), {v_bxor}({L['rb_sig']},{v_bxor}((d1*257+{L['rem_s']})%4294967296,d3)), {v_bxor}({L['rb_sig']},{v_bxor}((d2*521+d3)%4294967296,{L['rem_s']})) }};"
+            f"local pr11=({v_lshift}(psig,11)+{v_rshift}(psig,21))%4294967296;"
+            f"local pr19=({v_lshift}(psig,19)+{v_rshift}(psig,13))%4294967296;"
+            f"local dmix={{ {v_bxor}({v_bxor}({L['rb_sig']},{v_bxor}(d1,{L['rem_s']})),psig), {v_bxor}({v_bxor}({L['rb_sig']},{v_bxor}(d2,rrot)),pr11), {v_bxor}({v_bxor}({L['rb_sig']},{v_bxor}((d1*257+{L['rem_s']})%4294967296,d3)),psig), {v_bxor}({v_bxor}({L['rb_sig']},{v_bxor}((d2*521+d3)%4294967296,{L['rem_s']})),pr19) }};"
             f"local glo={L['gid']}%67108864;local ghi={v_mflr}({L['gid']}/67108864)%134217728;local gbase=(glo*65537+ghi*257)%4294967296;"
             + "".join(poly_eval_lines)
             + "end;"
@@ -2577,20 +3045,22 @@ def compile_polymorphic_vm(
         game_key_lua = f"{L['gs']}[1],{L['gs']}[2],{L['gs']}[3],{L['gs']}[4]={g_env_shares[0]},{g_env_shares[1]},{g_env_shares[2]},{g_env_shares[3]};"
 
     env_lookup_expr = f"{v_env}" if is_luau else f"({v_type}({v_getfenv})=={v_type}({v_pcall})and {v_getfenv}())or _ENV or _G"
-    d0_hex = f"0x{cff_decoys[0]:X}"
-    d1_hex = f"0x{cff_decoys[-1]:X}"
+    p_opaq1 = _pick_prime_16(rng, 40009, 65521)
+    p_opaq2 = _pick_prime_16(rng, 40009, 65521, exclude={p_opaq1})
+    delta_op1 = (cff_b85_cfb ^ cff_decoys[0]) & 0xFFFF
+    delta_op2 = (cff_unpack_s1 ^ cff_decoys[-1]) & 0xFFFF
 
     branch_probe = (
         f"{lua51_fallback_stmt}"
         f"local {b_t1},{b_t2},{b_t3},{b_t4}={{}},{{}},0,{probe_nums_str};"
         f"for {b_i}=1,#{b_t4} do local {b_r}={v_bxor}(({b_t4}[{b_i}]-{b_i}*{probe_step})%256,{probe_xor});"
         f"if {b_r}==0 then {b_t1}[#{b_t1}+1]={v_char}({v_unpack}({b_t2},1,{b_t3}));{b_t2},{b_t3}={{}},0 else {b_t3}={b_t3}+1;{b_t2}[{b_t3}]={b_r} end end;"
-        f"local {b_t5}=0;local {b_t6}={v_smt}({{}},{{__metatable={mt_lock},__index=function(_,{b_j})local {b_r}={v_type}({b_j})=={v_type}(1)and {b_j} or 19;{b_t5}={b_t5}+{b_r};return {b_r}*{mt_idx_m}+{mt_idx_a} end,__newindex=function(){b_t5}={b_t5}+{mt_new_a} end}});"
-        f"{b_t2}={b_t6}[5];{v_rset}({b_t6},5,{mt_raw_v});{b_t3}={b_t6}[5];"
-        f"{b_t4}=({b_t2}*{mt_w1}+{b_t3}*{mt_w2}+({v_rget}({b_t6},9,nil)==nil and {mt_w3} or 0)+({v_type}({v_gmt}({b_t6}))=={v_type}(1)and {v_gmt}({b_t6})or 0)+{b_t5}*{mt_w4})*({v_pcall}({v_smt},{b_t6},{{}})and 3 or 1);"
+        f"local {b_t5}=0;local {L['lkt']}={v_smt}({{}},{{__metatable={mt_lock},__index=function(_,{b_j})local {b_r}={v_type}({b_j})=={v_type}(1)and {b_j} or 19;{b_t5}={b_t5}+{b_r};return {b_r}*{mt_idx_m}+{mt_idx_a} end,__newindex=function(){b_t5}={b_t5}+{mt_new_a} end}});"
+        f"{b_t2}={L['lkt']}[5];{v_rset}({L['lkt']},5,{mt_raw_v});{b_t3}={L['lkt']}[5];"
+        f"{b_t4}=({b_t2}*{mt_w1}+{b_t3}*{mt_w2}+({v_rget}({L['lkt']},9,nil)==nil and {mt_w3} or 0)+({v_type}({v_gmt}({L['lkt']}))=={v_type}(1)and {v_gmt}({L['lkt']})or 0)+{b_t5}*{mt_w4})*({v_pcall}({v_smt},{L['lkt']},{{}})and 3 or 1);"
         f"local {b_r}={env_lookup_expr};"
         f"{b_t5}={v_type}({v_str_lib})=={v_type}({v_ctx})and {v_str_lib}[{b_t1}[1]];"
-        f"{b_t6}={v_type}({b_r}[{b_t1}[2]])=={v_type}({v_ctx})and {b_r}[{b_t1}[2]];"
+        f"local {b_t6}={v_type}({b_r}[{b_t1}[2]])=={v_type}({v_ctx})and {b_r}[{b_t1}[2]];"
         f"{b_t2}={v_dbginfo} or({b_t6} and {v_type}({b_t6}[{b_t1}[3]])=={v_type}({v_pcall})and {b_t6}[{b_t1}[3]]);"
         f"{b_t3}={b_t6} and {v_type}({b_t6}[{b_t1}[4]])=={v_type}({v_pcall})and {b_t6}[{b_t1}[4]];"
         f"{isyield_and_stack_lua}"
@@ -2606,10 +3076,14 @@ def compile_polymorphic_vm(
         f"return 71 end;"
         f"local {L['wref']}={b_j}({v_pcall});local {b_t8}={can_val};"
         f"if {v_type}({b_t2})=={v_type}({v_pcall})then local {L['p1']},{L['p2']},{L['p3']},{L['p4']},{L['p5']}={v_pcall}({b_t2},{b_i},{v_char}(115,108,97));"
-        f"if {L['p1']} and {v_type}({L['p2']})=={v_type}({b_t1}[1])then {b_t8}=({v_byte}({L['p2']},1)==91 and {v_byte}({L['p2']},2)==67 and {v_byte}({L['p2']},3)==93 and {L['p3']}==-1)and 991 or((({L['p3']} and {L['p3']}>=1)and 1 or 9)*{can_w1}+({L['p4']} or 0)*{can_w2}+({L['p5']} and 83 or {can_w3}))end "
+        f"local {L['r1']},{L['r3']}={v_pcall}({b_t2},{L['rfn']},{v_char}(108));"
+        f"if {L['p1']} and {v_type}({L['p2']})=={v_type}({b_t1}[1])then local {L['rln']}=({L['r1']} and {v_type}({L['p3']})=={v_type}(1)and {v_type}({L['r3']})=={v_type}(1)and {L['p3']}>=1 and {L['r3']}>=1)and(1+(({L['p3']}-{L['r3']})%65536))or 9;"
+        f"{b_t8}=({v_byte}({L['p2']},1)==91 and {v_byte}({L['p2']},2)==67 and {v_byte}({L['p2']},3)==93 and {L['p3']}==-1)and 991 or({L['rln']}*{can_w1}+({L['p4']} or 0)*{can_w2}+({L['p5']} and 83 or {can_w3}))end "
         f"elseif {v_type}({b_t3})=={v_type}({v_pcall})then local {L['p1']},{L['p2']}={v_pcall}({b_t3},{b_i},{v_char}(83,108,117));"
+        f"local {L['r1']},{L['r2']}={v_pcall}({b_t3},{L['rfn']},{v_char}(83,108));"
         f"if {L['p1']} and {v_type}({L['p2']})=={v_type}({v_ctx})then local {L['gw2']},{L['gl2']}={L['p2']}[{b_t1}[12]],{L['p2']}[{b_t1}[13]];"
-        f"if {v_type}({L['gw2']})=={v_type}({b_t1}[1])then local {L['p3']}=({L['gl2']} and {L['gl2']}>=1)and 1 or 9;{b_t8}={can_l51_expr} end end "
+        f"local {L['gr2']}=({L['r1']} and {v_type}({L['r2']})=={v_type}({v_ctx}))and {L['r2']}[{b_t1}[13]]or nil;"
+        f"if {v_type}({L['gw2']})=={v_type}({b_t1}[1])then local {L['p3']}=({L['gl2']} and {L['gr2']} and {L['gl2']}>=1 and {L['gr2']}>=1)and(1+(({L['gl2']}-{L['gr2']})%65536))or 9;{b_t8}={can_l51_expr} end end "
         f"elseif {v_type}({b_t5})=={v_type}({v_pcall})then local {L['s1']},{L['s2']}={v_pcall}({b_t5},{b_i});"
         f"if {L['s1']} and {v_type}({L['s2']})=={v_type}({b_t1}[1])and #{L['s2']}>6 then {b_t8}={can_dump_expr} else {b_t8}=883 end end;"
         f"local {L['xpen']}={b_k};"
@@ -2639,7 +3113,7 @@ def compile_polymorphic_vm(
         f"for {b_k}=1,#{L['fl']} do local {L['fn']}={L['fl']}[{b_k}];local {L['tn']}={v_type}({L['fn']});"
         f"local {L['mx']}={v_band}({b_j}({L['fn']})+({v_byte}({L['tn']},1)or 0)*#{L['tn']}+{b_k}*{sp_idx_m1},16777215);"
         f"{L['sp0']},{L['sp1']},{L['sp2']},{L['sp3']}={L['arx']}({L['sp0']},{L['sp1']},{L['sp2']},{L['sp3']},({L['mx']}+{b_k}*{sp_idx_m2})%4294967296,{sp_m1},{sp_m2})end;"
-        f"local {L['gs']}={{0,0,0,0}};{game_key_lua}"
+        f"local {L['gs']}={{0,0,0,0}};if {b_j}({v_char})=={L['wref']} then {game_key_lua} end;"
         f"for {b_k}=1,4 do {L['sp0']},{L['sp1']},{L['sp2']},{L['sp3']}={L['arx']}({L['sp0']},{L['sp1']},{L['sp2']},{L['sp3']},{L['gs']}[{b_k}],{sp_m1},{sp_m2})end;"
         f"local fk0,fk1,fk2,fk3={v_bxor}({L['sp0']},{iv0}),{v_bxor}({L['sp1']},{iv1}),{v_bxor}({L['sp2']},{iv2}),{v_bxor}({L['sp3']},{iv3});"
         f"local gm0,gm1,gm2,gm3={L['arx']}({L['gs']}[1],{L['gs']}[2],{L['gs']}[3],{L['gs']}[4],1481765933,{sp_m1},{sp_m2});"
@@ -2648,8 +3122,9 @@ def compile_polymorphic_vm(
         f"{v_ctx}[{k_argc}]={v_sel}({v_char}(35),{v_unpack}({v_args}));"
         f"local inv_v=({v_bxor}(bvec,({b_t4}*{inv_mul1})%4294967296)+{b_t8}*{inv_mul2})%65521;"
         f"{v_ctx}[{k_inv}]=inv_v;"
-        f"local oqa,oqb={v_bxor}(fk0%65536,inv_v),(bvec+{b_t4})%4096;"
-        f"{v_st}=(((oqa+oqb)-{v_bxor}(oqa,oqb))~=2*{v_band}(oqa,oqb))and {d0_hex} or 0x{cff_b85_cfb:X}"
+        f"local f_op1=1;do local b,e=(({v_bxor}(fk0%65536,inv_v)+{b_t4})%{p_opaq1 - 1})+1,{p_opaq1 - 1}+({v_pcall}({v_smt},{L['lkt']},{{}})and 1 or 0);"
+        f"while e>0 do if e%2==1 then f_op1=(f_op1*b)%{p_opaq1};e=e-1 end;b=(b*b)%{p_opaq1};e=(e-e%2)/2 end end;"
+        f"{v_st}={v_bxor}(0x{cff_b85_cfb:X},((f_op1-1)*{delta_op1})%65536)"
     )
 
     if is_luau:
@@ -2710,7 +3185,7 @@ def compile_polymorphic_vm(
         f"local {b_t3}={slices_tbl_str};local ns=#{b_t3};local ord={{}};"
         f"for {b_i}=1,ns do ord[{b_i}]={b_i} end;"
         f"local sst={v_bxor}({v_ctx}[{k_k1}]or 0,{v_ctx}[{k_k3}]or 0);if sst==0 then sst=1511506921 end;"
-        f"for {b_i}=ns,2,-1 do sst=(sst*1664525+1013904223)%4294967296;local j=(sst%{b_i})+1;ord[{b_i}],ord[j]=ord[j],ord[{b_i}] end;"
+        f"for {b_i}=ns,2,-1 do sst=(sst*{s1_shuf_m}+{s1_shuf_c})%4294967296;local j=(sst%{b_i})+1;ord[{b_i}],ord[j]=ord[j],ord[{b_i}] end;"
         f"local {b_t5},{b_r},{b_j},{b_k}={{}},0,0,0;"
         f"for {b_i}=1,ns do local seg={b_t3}[ord[{b_i}]];for p=1,#seg do "
         f"local d={b_t2}[{v_byte}(seg,p)];if d~=nil then {b_j}={b_j}*85+(d-{b_r})%85;{b_k}={b_k}+1;"
@@ -2729,8 +3204,10 @@ def compile_polymorphic_vm(
         f"if {b_t7}<32 then {v_st}=0;return end;"
         f"{hdr_len_lua}if rlen<26 or(rlen+4)>{b_t7} then {v_st}=0;return end;"
         f"{v_ctx}[{k_plain}],{v_ctx}[{k_plen}]={b_t6},rlen;"
-        f"local oq2a,oq2b={v_bxor}(c0%65536,{v_ctx}[{k_inv}]or 0),(c2+rlen)%8192;"
-        f"{v_st}=({v_band}(oq2a,{v_bxor}(oq2a,oq2b))~=(oq2a-{v_band}(oq2a,oq2b)))and {d1_hex} or 0x{cff_unpack_s1:X}"
+        f"local _,_,gn_op2={v_pcall}({v_gsub},{v_char}({bv_c1},{bv_c2}),{v_char}(46),{v_char}(46));"
+        f"local f_op2=1;do local b,e=(({v_bxor}(c0%65536,{v_ctx}[{k_inv}]or 0)+rlen)%{p_opaq2 - 1})+1,{p_opaq2 - 3}+(gn_op2 or 0);"
+        f"while e>0 do if e%2==1 then f_op2=(f_op2*b)%{p_opaq2};e=e-1 end;b=(b*b)%{p_opaq2};e=(e-e%2)/2 end end;"
+        f"{v_st}={v_bxor}(0x{cff_unpack_s1:X},((f_op2-1)*{delta_op2})%65536)"
     )
 
     branch_unpack_s1 = (
@@ -2806,13 +3283,21 @@ def compile_polymorphic_vm(
 
     decoy_pairs = []
     for d_idx, d_state in enumerate(cff_decoys):
-        dm1 = rng.randint(275_001, 485_000) * 4 + 1
+        dm1 = rand_lcg_mul4()
         da1 = rng.randint(100_001, 900_000_001) * 2 + 1
         dx1 = rand_safe(1025, 65535)
         if d_idx + 1 < len(cff_decoys):
             decoy_pairs.append((d_state, f"local {b_t1}={v_bxor}({v_ctx}[{k_k0}]or 1,{dx1});{v_ctx}[{k_k0}]=({b_t1}*{dm1}+{da1})%4294967296;{v_st}=0x{cff_decoys[d_idx + 1]:X}"))
         else:
-            decoy_pairs.append((d_state, f"local {b_t1}={v_ctx}[{k_mac}]or {dx1};{v_ctx}[{k_mac}]=({b_t1}*{dm1}+{da1})%4294967296;{v_st}=0"))
+            sh_d = rng.randint(3, 19)
+            live_rejoin = cff_unpack_s1 if (dx1 % 2 == 0) else cff_s1_fetch
+            decoy_pairs.append((
+                d_state,
+                f"local {b_t1}={v_ctx}[{k_mac}]or {dx1};"
+                f"{v_ctx}[{k_mac}]={v_bxor}({v_lshift}({b_t1},{sh_d}),({b_t1}*{dm1}+{da1})%4294967296);"
+                f"{v_ctx}[{k_k2}]={v_bxor}({v_ctx}[{k_k2}]or 0,{dx1});"
+                f"{v_st}=0x{live_rejoin:X}",
+            ))
 
     cff_branches = [(cff_probe, branch_probe), (cff_b85_cfb, branch_b85_cfb), (cff_unpack_s1, branch_unpack_s1), (cff_s1_fetch, branch_s1_fetch), (cff_s1_disp, branch_s1_disp), *decoy_pairs]
     rng.shuffle(cff_branches)
@@ -2820,7 +3305,7 @@ def compile_polymorphic_vm(
 
     vm_body = (
         f"return(function({iife_params_str})"
-        f"local {v_st},{v_ctx},{v_anchor}=0x{cff_probe:X},{{[{k_k0}]={iv0}}},{{}};"
+        f"local {v_st},{v_ctx},{v_anchor},{L['rfn']}=0x{cff_probe:X},{{[{k_k0}]={iv0}}},{{}},function()end;"
         f"while {v_st}~=0 do {cff_if_chain} end "
         f"end)({iife_args_str})"
     ).replace("\r", " ").replace("\n", " ")
@@ -2832,6 +3317,8 @@ def compile_polymorphic_vm(
                 clean_source, rel_path, bridge, file_seed=file_seed + 13, target=target,
                 game_ids=game_ids, dom_profile_1=dom_profile_1, dom_profile_2=dom_profile_2,
                 remote_key_url=remote_key_url, remote_key_shard=remote_key_shard,
+                remote_master_secret=remote_master_secret, build_id=build_id,
+                game_props=game_props, game_props_2=game_props_2,
                 obfuscate_module_ids=obfuscate_module_ids,
             )
     if STATIC_CONST_ARITH_RE.search(output):
@@ -2839,37 +3326,41 @@ def compile_polymorphic_vm(
             clean_source, rel_path, bridge, file_seed=file_seed + 17, target=target,
             game_ids=game_ids, dom_profile_1=dom_profile_1, dom_profile_2=dom_profile_2,
             remote_key_url=remote_key_url, remote_key_shard=remote_key_shard,
+            remote_master_secret=remote_master_secret, build_id=build_id,
+            game_props=game_props, game_props_2=game_props_2,
             obfuscate_module_ids=obfuscate_module_ids,
         )
     return output
 
 
-def parse_dom_profile_arg(spec: str) -> Tuple[int, List[Tuple[str, str]]]:
+def parse_dom_profile_arg(spec: str) -> Tuple[int, List[DomEntrySpec]]:
     """
-    Parses `<threshold>:<root>:<Name>,<root>:<Name>,...` where `<root>` is `rs` (ReplicatedStorage)
-    or `ws` (Workspace), e.g.: `3:rs:Core,rs:Remotes,ws:Map,ws:Zones`.
+    Parses `<threshold>:<root>[:<ClassName>]:<Name>,...` where `<root>` is `rs` (ReplicatedStorage)
+    or `ws` (Workspace), e.g.: `3:rs:Core,rs:ModuleScript:Remotes,ws:Map,ws:Zones`.
     """
     parts = spec.split(":", 1)
     if len(parts) != 2:
         raise ValueError(f"Invalid --dom-quorum spec: {spec!r}")
     threshold = int(parts[0])
-    entries: List[Tuple[str, str]] = []
+    entries: List[DomEntrySpec] = []
     for item in parts[1].split(","):
         item = item.strip()
         if not item:
             continue
-        if ":" in item:
-            rtag, nm = item.split(":", 1)
-            entries.append(("W" if rtag.lower().startswith("w") else "R", nm.strip()))
+        segs = [s.strip() for s in item.split(":") if s.strip()]
+        if len(segs) >= 3:
+            entries.append(("W" if segs[0].lower().startswith("w") else "R", segs[1], segs[2]))
+        elif len(segs) == 2:
+            entries.append(("W" if segs[0].lower().startswith("w") else "R", segs[1]))
         else:
-            entries.append(("R", item))
+            entries.append(("R", segs[0]))
     if not (2 <= threshold <= len(entries)):
         raise ValueError(f"Quorum threshold {threshold} must satisfy 2 <= k <= {len(entries)}")
     return threshold, entries
 
 
 def run_self_test() -> int:
-    print("[Luaobf v9.0] Running standalone Dual-VM, Quorum DOM, and Ephemeral CF Worker self-tests...")
+    print("[Luaobf v10.0] Running standalone Dual-VM, Preimage Quorum DOM, and 256-Bit DH Worker self-tests...")
     bridge = PrometheusBridge()
 
     sample = r"""
@@ -2904,13 +3395,21 @@ def run_self_test() -> int:
     assert res_u["pi"] == 3.141592653589793 and res_u["nz"] is True
     assert res_u["sec"] == "https://api.example.invalid/token/alpha99"
     assert res_u["af"] == 19 and res_u["lj"] == 1275 and res_u["obf"] is True
-    print(f"  [PASS] Universal Luau Dual-VM execution (max_scope_locals={max_loc}, size={len(obf_univ)}B)")
+    # Verify relative line-delta: prepending multi-line `-- header\n` comments still executes cleanly!
+    hdr_src = "-- header 1\n-- header 2\n" + obf_univ
+    res_hdr = rt.eval(f"assert(loadstring({hdr_src!r}, '=univ_hdr'))")()
+    assert res_hdr["af"] == 19 and res_hdr["lj"] == 1275
+    print(f"  [PASS] Universal Luau Dual-VM + Packed Buffer + Native LPH_NO_VIRTUALIZE (max_locals={max_loc}, size={len(obf_univ)}B)")
 
-    # Test 3-of-5 Quorum DOM + Ephemeral CF Worker Challenge-Response
+    # Test 3-of-5 Zero-String ARX-128 Preimage DOM + 256-Bit Ephemeral DH Worker + --game-props
     gid1 = 700000001
-    dom_prof = (3, [("R", "CoreSys"), ("R", "NetBus"), ("R", "Assets"), ("W", "MapRoot"), ("W", "Actors")])
+    dom_prof: Tuple[int, List[DomEntrySpec]] = (
+        3,
+        [("R", "ModuleScript", "CoreSys"), ("R", "Folder", "NetBus"), ("R", "Folder", "Assets"), ("W", "Folder", "MapRoot"), ("W", "Folder", "Actors")],
+    )
     rem_url = "https://worker.example.invalid/k?t=UnitTok77"
-    rem_shard = 0x55AA99CC
+    master_sec = "UnitMasterSecret_v10"
+    props1 = parse_game_props_arg("game.CreatorId=424242")
     obf_locked = compile_polymorphic_vm(
         "return 'UNLOCKED_' .. tostring(21 * 2)",
         "locked.lua",
@@ -2920,37 +3419,52 @@ def run_self_test() -> int:
         game_ids=(gid1, gid1),
         dom_profile_1=dom_prof,
         remote_key_url=rem_url,
-        remote_key_shard=rem_shard,
+        remote_master_secret=master_sec,
+        build_id=0xABCDEF01,
+        game_props=props1,
     )
-    for _, nm in dom_prof[1]:
-        assert nm not in obf_locked, f"DOM anchor {nm} leaked in plaintext!"
+    for leak in ("CoreSys", "NetBus", "Assets", "MapRoot", "Actors", "CreatorId", "UnitMasterSecret_v10"):
+        assert leak not in obf_locked, f"Secret/anchor {leak} leaked in plaintext!"
 
     rt2 = lua51.LuaRuntime(unpack_returned_tuples=True)
     install_fn2 = rt2.eval(f"(function()\n{TEST_LUAU_ENV_LUA}\nreturn _install_luau_test_env\nend)()")
-    spec_tbl = rt2.table_from({gid1: rt2.table_from([rt2.table_from([r, n]) for r, n in dom_prof[1]])})
+    spec_tbl = rt2.table_from({
+        gid1: rt2.table_from([
+            rt2.table_from(["R", "ModuleScript", "CoreSys"]),
+            rt2.table_from(["R", "Folder", "NetBus", "CoreSys"]),  # nested depth=2 under CoreSys!
+            rt2.table_from(["R", "Folder", "Assets"]),
+            rt2.table_from(["W", "Folder", "MapRoot"]),
+            rt2.table_from(["W", "Folder", "Actors", "MapRoot"]),  # nested depth=2 under MapRoot!
+        ])
+    })
     _, _, make_rbx = install_fn2(gid1, spec_tbl)
     seen: Set[str] = set()
-    sim_http = lambda u: cf_worker_simulate_http(u, rem_shard, hub_token="UnitTok77", seen_nonces=seen)
+    rec_ffc_calls: List[str] = []
+    sim_http = lambda u: cf_worker_simulate_http(u, master_secret=master_sec, hub_token="UnitTok77", seen_nonces=seen)
 
-    # Rename 2 of 5 folders -> 3/5 survive -> MUST UNLOCK!
+    # Rename parent `CoreSys` -> `CoreSysV2` and `Assets` -> `AssetsV2` -> child `NetBus` at depth=2 + `MapRoot` + `Actors` (3/5 >= 3) STILL MATCH!
     make_rbx(gid1, None, rt2.table_from({
-        "rename_dom": rt2.table_from({"Assets": "AssetsV2", "Actors": "ActorsV2"}),
+        "rename_dom": rt2.table_from({"CoreSys": "CoreSysV2", "Assets": "AssetsV2"}),
         "http_get_fn": sim_http,
+        "on_rec_ffc": lambda nm: rec_ffc_calls.append(str(nm)),
+        "game_props": rt2.table_from({"CreatorId": 424242}),
     }))
     assert rt2.eval(f"assert(loadstring({obf_locked!r}, '=l1'))")() == "UNLOCKED_42"
+    assert len(rec_ffc_calls) == 0, f"Unexpected recursive FindFirstChild: {rec_ffc_calls}"
 
-    # Rename 3 of 5 folders -> 2/5 survive (< 3) -> MUST FAIL CLOSED!
+    # Rename 3 of 5 anchors -> 2/5 survive (< 3) -> MUST FAIL CLOSED!
     make_rbx(gid1, None, rt2.table_from({
         "rename_dom": rt2.table_from({"CoreSys": "C2", "Assets": "A2", "Actors": "X2"}),
         "http_get_fn": sim_http,
+        "game_props": rt2.table_from({"CreatorId": 424242}),
     }))
     assert rt2.eval(f"assert(loadstring({obf_locked!r}, '=l2'))")() is None
-    print("  [PASS] 3-of-5 Quorum DOM recovery + below-threshold fail-closed + Ephemeral CF Worker anti-replay")
+    print("  [PASS] 3-of-5 Preimage Quorum DOM (depth 1..3, zero recursive FFC) + 256-Bit Ephemeral DH + --game-props")
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Luaobf v9.0 — Polymorphic Luau / Lua 5.1 Dual-VM Obfuscator")
+    parser = argparse.ArgumentParser(description="Luaobf v10.0 — Polymorphic Luau / Lua 5.1 Dual-VM Obfuscator")
     parser.add_argument("input", nargs="?", help="Input .lua/.luau source file")
     parser.add_argument("-o", "--output", help="Output obfuscated .lua file path")
     parser.add_argument("--bundle-dir", help="Bundle an entire directory of .lua/.luau modules before obfuscating")
@@ -2958,11 +3472,15 @@ def main() -> int:
     parser.add_argument("--target", choices=["luau", "lua51"], default="luau", help="Target VM dialect (default: luau)")
     parser.add_argument("--seed", type=int, default=None, help="Optional deterministic integer seed")
     parser.add_argument("--game-ids", help="Optional comma-separated Roblox Universe GameId(s) to lock execution")
-    parser.add_argument("--dom-quorum", help="Optional k-of-n DOM quorum spec, e.g. '3:rs:Core,rs:Remotes,ws:Map,ws:Zones'")
+    parser.add_argument("--dom-quorum", help="Optional k-of-n DOM quorum spec, e.g. '3:rs:Core,rs:ModuleScript:Remotes,ws:Map'")
     parser.add_argument("--dom-quorum-2", help="Optional second GameId k-of-n DOM quorum spec")
-    parser.add_argument("--remote-key-url", help="Optional Cloudflare Worker URL for ephemeral Feistel key-shard challenge")
-    parser.add_argument("--remote-key-shard", help="32-bit hex/int key shard matching Worker env.KEY_SHARD (e.g. 0xA1B2C3D4)")
-    parser.add_argument("--self-test", action="store_true", help="Run standalone v9.0 security & runtime self-tests")
+    parser.add_argument("--game-props", help="Optional live property bindings, e.g. 'game.CreatorId=12345,ws.Ver.Value=2'")
+    parser.add_argument("--game-props-2", help="Optional second GameId live property bindings")
+    parser.add_argument("--remote-key-url", help="Optional Cloudflare Worker URL for 256-bit Ephemeral DH key-shard handshake")
+    parser.add_argument("--remote-key-shard", help="32-bit hex/int fallback shard matching Worker env.KEY_SHARD")
+    parser.add_argument("--remote-master-secret", default="", help="Server-held MASTER_SECRET used to derive per-build shard (never embedded in Lua!)")
+    parser.add_argument("--build-id", help="Optional 32-bit hex/int build ID for MASTER_SECRET KDF")
+    parser.add_argument("--self-test", action="store_true", help="Run standalone v10.0 security & runtime self-tests")
     args = parser.parse_args()
 
     if args.self_test:
@@ -2991,7 +3509,10 @@ def main() -> int:
 
     dom1 = parse_dom_profile_arg(args.dom_quorum) if args.dom_quorum else None
     dom2 = parse_dom_profile_arg(args.dom_quorum_2) if args.dom_quorum_2 else None
+    props1 = parse_game_props_arg(args.game_props) if args.game_props else None
+    props2 = parse_game_props_arg(args.game_props_2) if args.game_props_2 else None
     rem_shard = int(str(args.remote_key_shard), 0) if args.remote_key_shard else 0
+    bid = int(str(args.build_id), 0) if args.build_id else None
 
     bridge = PrometheusBridge()
     obf_code = compile_polymorphic_vm(
@@ -3005,13 +3526,17 @@ def main() -> int:
         dom_profile_2=dom2,
         remote_key_url=args.remote_key_url,
         remote_key_shard=rem_shard,
+        remote_master_secret=args.remote_master_secret,
+        build_id=bid,
+        game_props=props1,
+        game_props_2=props2,
     )
     stmts, max_loc = bridge.verify_luau_syntax(obf_code, label)
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     with open(args.output, "w", encoding="utf-8", newline="\n") as f:
         f.write(obf_code)
     print(
-        f"[Luaobf v9.0] Obfuscated {label} -> {args.output} | "
+        f"[Luaobf v10.0] Obfuscated {label} -> {args.output} | "
         f"{len(clean_src)}B -> {len(obf_code)}B | 1 line | max_locals={max_loc} | {time.time() - t0:.2f}s"
     )
     return 0

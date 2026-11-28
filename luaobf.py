@@ -2229,7 +2229,7 @@ class IdentifierGenerator:
             cand = self._rng.choice(self._first) + "".join(
                 self._rng.choice(self._rest) for _ in range(ln - 1)
             )
-            if cand not in self._used:
+            if any(c.isupper() for c in cand) and cand not in self._used:
                 self._used.add(cand)
                 return cand
 

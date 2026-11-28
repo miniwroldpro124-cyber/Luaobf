@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import itertools
+import json
 import os
 import random
 import re
@@ -137,6 +138,8 @@ PROBE_SYMBOLS = [
     "GetClientId",          # 48
     "tostring",             # 49
     "GetChildren",          # 50
+    "getgenv",              # 51
+    "getfenv",              # 52
 ]
 
 
@@ -150,6 +153,7 @@ def _shash24(s: str) -> int:
 CLS_FOLDER_H24 = _shash24("Folder")
 CLS_MODSCR_H24 = _shash24("ModuleScript")
 CLS_CONFIG_H24 = _shash24("Configuration")
+CLS_MODEL_H24 = _shash24("Model")
 
 
 def _is_prime_small(n: int) -> bool:
@@ -1588,6 +1592,7 @@ class PrometheusBridge:
                         end
                     elseif sec == 6 then
                         local code = proto.code or {{}}
+                        local fetchVst = proto.fetchVst
                         emitVarint(#code)
                         for i = 1, #code do
                             local enc = layout:encode(code[i])
@@ -1598,7 +1603,8 @@ class PrometheusBridge:
                                 local jslot = layout.operandsById[enc[1]][2]
                                 enc[jslot] = bxor32(enc[jslot], jkey)
                             end
-                            local sboxOp = cfg.inv_op_perm[enc[1]]
+                            local fv7 = ((fetchVst and fetchVst[i]) or 0) % 128
+                            local sboxOp = bxor32(cfg.inv_op_perm[enc[1]], fv7)
                             emitEncByte(bxor32(sboxOp, (i * cfg.op_m1 + opSalt) % 256))
                             local mask, mult = 0, 1
                             for slot = 2, 5 do
@@ -1620,9 +1626,9 @@ class PrometheusBridge:
                                         emitVarint(#v)
                                         for j = 1, #v do emitVarint(v[j]) end
                                     elseif v < 0 then
-                                        emitVarint(-v)
+                                        emitVarint(bxor32(-v, fv7))
                                     else
-                                        emitVarint(v)
+                                        emitVarint(bxor32(v, fv7))
                                     end
                                 end
                             end
@@ -2185,6 +2191,29 @@ end
             """
         )
 
+        self._mangle_luau_fn = self.rt.eval(
+            """
+            function(code, seed)
+                math.randomseed(seed or 202611)
+                local ast = Parser:new({ LuaVersion = "LuaU" }):parse(code, "v11_stub")
+                analyzeBindings(ast)
+                if type(NameGenerators.MangledShuffled.prepare) == "function" then
+                    NameGenerators.MangledShuffled.prepare(ast)
+                end
+                renameVariables(ast, {
+                    Keywords = Enums.Conventions.LuaU.Keywords,
+                    generateName = NameGenerators.MangledShuffled.generateName,
+                    prefix = "",
+                })
+                local out = Unparser:new({ LuaVersion = "LuaU", PrettyPrint = false }):unparse(ast)
+                return (out:gsub("[\\r\\n]+", " "))
+            end
+            """
+        )
+
+    def mangle_and_minify_luau(self, code: str, seed: int = 202611) -> str:
+        return str(self._mangle_luau_fn(code, seed)).strip() + "\n"
+
     def compile_stage2_vmify(
         self,
         code: str,
@@ -2383,6 +2412,8 @@ def compile_polymorphic_vm(
     eff_gid_mode = bool(game_ids)
     has_dom1 = lock_roblox and dom_profile_1 is not None and len(dom_profile_1[1]) >= 2
     has_dom2 = lock_roblox and dom_profile_2 is not None and len(dom_profile_2[1]) >= 2 and target_g2 != target_g1
+    dom1_thresh = dom_profile_1[0] if (has_dom1 and dom_profile_1 is not None) else 1
+    dom2_thresh = dom_profile_2[0] if (has_dom2 and dom_profile_2 is not None) else 1
 
     dom_sec_1 = [rand_safe(1_000_001, pr - 2) if has_dom1 else 0 for pr in dom_primes]
     dom_sec_2 = []
@@ -2719,7 +2750,7 @@ def compile_polymorphic_vm(
     v_pcall, v_type, v_tonum, v_sel, v_unpack = L.alloc(), L.alloc(), L.alloc(), L.alloc(), L.alloc()
     v_dbginfo, v_isyield, v_mflr, v_err = L.alloc(), L.alloc(), L.alloc(), L.alloc()
     v_smt, v_gmt, v_rset, v_rget = L.alloc(), L.alloc(), L.alloc(), L.alloc()
-    v_getfenv, v_setfenv, v_env = L.alloc(), L.alloc(), L.alloc()
+    v_getfenv, v_setfenv, v_env, v_g = L.alloc(), L.alloc(), L.alloc(), L.alloc()
     v_bcreate, v_bru8, v_bwu8, v_bru32, v_bwu32 = L.alloc(), L.alloc(), L.alloc(), L.alloc(), L.alloc()
     v_str_lib, v_tbl_lib, v_args = L.alloc(), L.alloc(), L.alloc()
     v_st, v_ctx, v_anchor = L.alloc(), L.alloc(), L.alloc()
@@ -2753,7 +2784,7 @@ def compile_polymorphic_vm(
             (v_pcall, "pcall"), (v_type, "type"), (v_tonum, "tonumber"), (v_sel, "select"), (v_unpack, "unpack or table.unpack"),
             (v_dbginfo, "debug and debug.info"), (v_isyield, "coroutine and coroutine.isyieldable"), (v_mflr, "math.floor"),
             (v_smt, "setmetatable"), (v_gmt, "getmetatable"), (v_rset, "rawset"), (v_rget, "rawget"),
-            (v_env, "_ENV"), (v_str_lib, "string"), (v_tbl_lib, "table"), (v_args, "{...}"),
+            (v_env, "_ENV or(getgenv and getgenv())"), (v_g, "_G"), (v_str_lib, "string"), (v_tbl_lib, "table"), (v_args, "{...}"),
         ]
     else:
         iife_pairs = [
@@ -2930,18 +2961,19 @@ def compile_polymorphic_vm(
 
             dom_quorum_lua += (
                 f"do local pst={{{{}},{{}},{{}},{{}},{{}},{t1_tags_str},{s1_strs[0]},{s1_strs[1]},{s1_strs[2]}}};{sst_init}"
-                f"local vcnt=0;"
-                f"local function scn(nd,rid,dp)"
-                f"if not nd or dp>3 or vcnt>=256 then return end;"
+                f"local bq,qh,qt,vcnt={{}},1,0,0;"
+                f"if rs then qt=qt+1;bq[qt]={{rs,{dom_r_id},1}} end;"
+                f"if {L['wobj']} then qt=qt+1;bq[qt]={{{L['wobj']},{dom_w_id},1}} end;"
+                f"while qh<=qt do local cur=bq[qh];qh=qh+1;local nd,rid,dp=cur[1],cur[2],cur[3];"
                 f"local okk,ks={v_pcall}(function()return nd[{b_t1}[50]](nd)end);"
-                f"if not okk or {v_type}(ks)~={v_type}({v_ctx})then return end;"
+                f"if okk and {v_type}(ks)=={v_type}({v_ctx})then "
                 f"for ki=1,#ks do local ch=ks[ki];"
                 f"if ch~=nil and {v_type}(ch)=={b_t1}[16]then "
                 f"local tok=true;if {L['f_to']}~=nil then local ot,rt={v_pcall}({L['f_to']},ch);if not ot or rt~={b_t1}[19]then tok=false end end;"
                 f"if tok then local oc,cn={v_pcall}(function()return ch[{b_t1}[20]]end);local on,nm={v_pcall}(function()return ch[{b_t1}[44]]end);"
                 f"if oc and on and {v_type}(cn)=={v_type}({b_t1}[1])and {v_type}(nm)=={v_type}({b_t1}[1])then local hc=sh24(cn);"
-                f"if hc=={CLS_FOLDER_H24} or hc=={CLS_MODSCR_H24} or hc=={CLS_CONFIG_H24} then "
-                f"vcnt=vcnt+1;local hn=sh24(nm);"
+                f"if hc=={CLS_FOLDER_H24} or hc=={CLS_MODSCR_H24} or hc=={CLS_CONFIG_H24} or hc=={CLS_MODEL_H24} then "
+                f"local hn=sh24(nm);"
                 f"local i0,i1,i2,i3=(gl+rid)%4294967296,(gh_i*65537+hc)%4294967296,(hn*257+(hc%251))%4294967296,{L['rb_sig']};"
                 f"local a0,a1,a2,a3={L['arx']}(i0,i1,i2,i3,{v_bxor}(hn,{dom_salt}),{dom_arx1},{dom_arx2});"
                 f"a0,a1,a2,a3={L['arx']}(a0,a1,a2,a3,{v_bxor}(gl,{v_bxor}(gh_i,rid)),{dom_arx1},{dom_arx2});"
@@ -2949,10 +2981,10 @@ def compile_polymorphic_vm(
                 f"for ix=1,{n1} do if h0==pst[6][ix]and not pst[5][ix]then pst[5][ix]=true;local n=#pst[1]+1;pst[1][n]=ix;"
                 f"pst[2][n]=(pst[7][ix]+(h1%{PRIME_P}))%{PRIME_P};pst[3][n]=(pst[8][ix]+(h2%{PRIME_P2}))%{PRIME_P2};pst[4][n]=(pst[9][ix]+(h3%{PRIME_P3}))%{PRIME_P3} end end;"
                 f"{sst_match}"
-                f"if dp<3 and vcnt<256 then scn(ch,rid,dp+1)end "
+                f"if dp<3 and vcnt<512 then vcnt=vcnt+1;qt=qt+1;bq[qt]={{ch,rid,dp+1}} end "
                 f"end end end end end end;"
-                f"scn(rs,{dom_r_id},1);scn({L['wobj']},{dom_w_id},1);"
-                f"{sel_tail}end;"
+                f"if #pst[1]>={dom1_thresh}" + (f" or #sst[1]>={dom2_thresh}" if has_dom2 else "") + " then break end "
+                f"end;{sel_tail}end;"
             )
 
         game_props_lua = ""
@@ -3044,7 +3076,14 @@ def compile_polymorphic_vm(
     else:
         game_key_lua = f"{L['gs']}[1],{L['gs']}[2],{L['gs']}[3],{L['gs']}[4]={g_env_shares[0]},{g_env_shares[1]},{g_env_shares[2]},{g_env_shares[3]};"
 
-    env_lookup_expr = f"{v_env}" if is_luau else f"({v_type}({v_getfenv})=={v_type}({v_pcall})and {v_getfenv}())or _ENV or _G"
+    env_lookup_stmt = (
+        f"if not {v_env} and {v_g} then "
+        f"if {v_type}({v_g}[{b_t1}[51]])=={v_type}({v_pcall})then {v_env}={v_g}[{b_t1}[51]]()"
+        f"elseif {v_type}({v_g}[{b_t1}[52]])=={v_type}({v_pcall})then {v_env}={v_g}[{b_t1}[52]](0)end end;"
+        f"local {b_r}={v_env} or {v_g};if not {v_env} then {v_env}={b_r} end;"
+        if is_luau
+        else f"local {b_r}=({v_type}({v_getfenv})=={v_type}({v_pcall})and {v_getfenv}())or _ENV or _G;"
+    )
     p_opaq1 = _pick_prime_16(rng, 40009, 65521)
     p_opaq2 = _pick_prime_16(rng, 40009, 65521, exclude={p_opaq1})
     delta_op1 = (cff_b85_cfb ^ cff_decoys[0]) & 0xFFFF
@@ -3058,7 +3097,7 @@ def compile_polymorphic_vm(
         f"local {b_t5}=0;local {L['lkt']}={v_smt}({{}},{{__metatable={mt_lock},__index=function(_,{b_j})local {b_r}={v_type}({b_j})=={v_type}(1)and {b_j} or 19;{b_t5}={b_t5}+{b_r};return {b_r}*{mt_idx_m}+{mt_idx_a} end,__newindex=function(){b_t5}={b_t5}+{mt_new_a} end}});"
         f"{b_t2}={L['lkt']}[5];{v_rset}({L['lkt']},5,{mt_raw_v});{b_t3}={L['lkt']}[5];"
         f"{b_t4}=({b_t2}*{mt_w1}+{b_t3}*{mt_w2}+({v_rget}({L['lkt']},9,nil)==nil and {mt_w3} or 0)+({v_type}({v_gmt}({L['lkt']}))=={v_type}(1)and {v_gmt}({L['lkt']})or 0)+{b_t5}*{mt_w4})*({v_pcall}({v_smt},{L['lkt']},{{}})and 3 or 1);"
-        f"local {b_r}={env_lookup_expr};"
+        f"{env_lookup_stmt}"
         f"{b_t5}={v_type}({v_str_lib})=={v_type}({v_ctx})and {v_str_lib}[{b_t1}[1]];"
         f"local {b_t6}={v_type}({b_r}[{b_t1}[2]])=={v_type}({v_ctx})and {b_r}[{b_t1}[2]];"
         f"{b_t2}={v_dbginfo} or({b_t6} and {v_type}({b_t6}[{b_t1}[3]])=={v_type}({v_pcall})and {b_t6}[{b_t1}[3]]);"
@@ -3333,6 +3372,409 @@ def compile_polymorphic_vm(
     return output
 
 
+def inject_anti_remotespy_shield(clean_source: str) -> str:
+    """Prepends the v11.0 In-Game Anti-RemoteSpy & Anti-HookMetamethod shield (`anti_remotespy.lua`)."""
+    for cand in (
+        os.path.join(THIS_DIR, "anti_remotespy.lua"),
+        os.path.join(ROOT_DIR, "tools", "anti_remotespy.lua"),
+    ):
+        if os.path.isfile(cand):
+            with open(cand, "r", encoding="utf-8") as f:
+                shield_src = f.read()
+            return (
+                "local __V11_SHIELD = (function()\n"
+                + shield_src
+                + "\nend)()\n"
+                + "if _G then pcall(rawset, _G, '__V11_SHIELD', __V11_SHIELD) end\n"
+                + clean_source
+            )
+    return clean_source
+
+
+def compile_x25519_loader_stub(
+    worker_url: str,
+    server_pub_hex: str,
+    bridge: PrometheusBridge,
+    build_id: int = 0x20261101,
+    fallback_worker_url: str = "",
+    pow_bits: int = 0,
+    canary_telemetry: bool = False,
+    game_ids: Optional[Tuple[int, int]] = None,
+    file_seed: Optional[int] = None,
+) -> str:
+    """
+    Generates a ~12-16 KB single-line obfuscated Thin Loader Stub containing ZERO Stage-2 VM or
+    application module bytes: Stage-1 C-closure anti-hook + relative line-delta + Level-Order BFS
+    DOM proof + RFC 7748 Curve25519 (`X25519`) Noise-IK handshake + Client PoW + Dual-Worker
+    failover + `SessionTicket` (`/v11/resume`), Lazy Module Streamer (`/v11/module`), Split-Exec
+    (`/v11/split`), Rolling Key Heartbeat (`/v11/heartbeat`), and Silent Canary Telemetry (`/v11/diag`).
+    """
+    clean_pub = server_pub_hex.strip().lower().removeprefix("0x")
+    if len(clean_pub) != 64:
+        raise ValueError("server_pub_hex must be a 64-char hex X25519 public key (32 bytes)")
+    pub_bytes = bytes.fromhex(clean_pub)
+    pub_limbs = [int.from_bytes(pub_bytes[i * 2 : i * 2 + 2], "little") for i in range(16)]
+    pub_limbs[15] &= 0x7FFF
+    pub_limbs_lua = "{" + ",".join(str(x) for x in pub_limbs) + "}"
+
+    base_u1 = worker_url.rstrip("/")
+    if base_u1.endswith("/v11/init"):
+        base_u1 = base_u1[: -len("/v11/init")]
+    base_u2 = fallback_worker_url.rstrip("/")
+    if base_u2.endswith("/v11/init"):
+        base_u2 = base_u2[: -len("/v11/init")]
+
+    rng_s = random.Random(file_seed or 20261111)
+    s_xor = rng_s.randint(29, 241)
+    s_step = rng_s.randint(5, 119) * 2 + 1
+    stub_strs = [
+        base_u1, base_u2, "/v11/init?b=", "/v11/resume?tk=", "/v11/module?mod=",
+        "/v11/split?act=", "/v11/heartbeat?tk=", "/v11/diag?e=",
+        "ReplicatedStorage", "HttpService", "RbxAnalyticsService", "GetClientId",
+        "GetChildren", "GetService", "HttpGet", "JSONDecode",
+        "ClassName", "Name", "DataModel", "Workspace", "GameId",
+    ]
+    raw_st = ("\0".join(stub_strs) + "\0").encode("utf-8")
+    enc_st = [((b ^ s_xor) + (i + 1) * s_step) & 0xFF for i, b in enumerate(raw_st)]
+    enc_st_lua = "{" + ",".join(str(x) for x in enc_st) + "}"
+    tg1, tg2 = game_ids if game_ids is not None else (0, 0)
+
+    stub_luau = f"""
+return (function(...)
+local _PSRV = {pub_limbs_lua}
+local _BID = {build_id & 0xFFFFFFFF}
+local _POW_BITS = {max(0, min(20, int(pow_bits)))}
+local _CANARY = {'true' if canary_telemetry else 'false'}
+local _bxor, _band, _bor, _lsh, _rsh = bit32.bxor, bit32.band, bit32.bor, bit32.lshift, bit32.rshift
+local _mflr, _byte, _char, _sub = math.floor, string.byte, string.char, string.sub
+local _unpack = table.unpack or unpack
+local _dinfo = debug and debug.info
+local _rfn = function() end
+local _diagMask = 0
+if type(_dinfo) == "function" then
+    local function _isc(fn)
+        if type(fn) ~= "function" then return false end
+        local ok, s, l = pcall(_dinfo, fn, "sl")
+        return ok and s == "[C]" and l == -1
+    end
+    if not _isc(pcall) or not _isc(_bxor) or not _isc(_char) or not _isc(_byte) then _diagMask = _bor(_diagMask, 1) end
+    if loadstring and not _isc(loadstring) then _diagMask = _bor(_diagMask, 2) end
+    local ok1, l1 = pcall(_dinfo, _rfn, "l")
+    local ok2, l2 = pcall(_dinfo, function() end, "l")
+    if ok1 and ok2 and type(l1) == "number" and type(l2) == "number" and l1 > 0 and l2 > 0 and l1 ~= l2 then _diagMask = _bor(_diagMask, 4) end
+end
+if _diagMask ~= 0 then return nil end
+local _EA, _EB, _EN, _ST = {enc_st_lua}, {{}}, 0, {{}}
+for i = 1, #_EA do
+    local r = _bxor((_EA[i] - i * {s_step}) % 256, {s_xor})
+    if r == 0 then _ST[#_ST + 1] = _char(_unpack(_EB, 1, _EN)); _EB, _EN = {{}}, 0
+    else _EN = _EN + 1; _EB[_EN] = r end
+end
+local _URLS = {{ _ST[1] }}
+if #_ST[2] > 0 then _URLS[2] = _ST[2] end
+local function _rotl(x, k) x = x % 4294967296; if k == 0 then return x end; return (_lsh(x, k) + _rsh(x, 32 - k)) % 4294967296 end
+local function _arx(s0, s1, s2, s3, w)
+    local a0 = (s0 + s1 + (w % 4294967296)) % 4294967296
+    local a3 = _rotl(_bxor(s3, a0), 16); local a2 = (s2 + a3) % 4294967296
+    local a1 = _rotl(_bxor(s1, a2), 12); a0 = (a0 * 1664525 + a1) % 4294967296
+    a3 = _bxor(a3, _rsh(a0, 15)); a2 = (a2 * 1013907 + a3) % 4294967296
+    a1 = _bxor(a1, _rsh(a2, 13)); return a0, a1, a2, a3
+end
+local function _djb2(s) local h = 5381; for i = 1, #s do h = (h * 33 + _byte(s, i)) % 4294967296 end; return h end
+local function _sh24(s) local h = 5381; for i = 1, #s do h = (h * 33 + _byte(s, i)) % 16777216 end; return h end
+local _domProof = 0
+if type(game) == "userdata" and type(workspace) == "userdata" then
+    pcall(function()
+        if game[_ST[17]] ~= _ST[19] or workspace[_ST[17]] ~= _ST[20] then return end
+        local gid = tonumber(game[_ST[21]]) or 0
+        if ({tg1} ~= 0 and gid ~= {tg1} and gid ~= {tg2}) then return end
+        local okRs, rs = pcall(function() return game[_ST[14]](game, _ST[9]) end)
+        local bq, qh, qt, vcnt = {{}}, 1, 0, 0
+        if okRs and type(rs) == "userdata" then qt = qt + 1; bq[qt] = {{ rs, 1, 1 }} end
+        qt = qt + 1; bq[qt] = {{ workspace, 2, 1 }}
+        local p0, p1, p2, p3 = 0x243F6A88, gid % 4294967296, 0x85A308D3, _BID
+        while qh <= qt do
+            local cur = bq[qh]; qh = qh + 1; local nd, rid, dp = cur[1], cur[2], cur[3]
+            local okK, ks = pcall(function() return nd[_ST[13]](nd) end)
+            if okK and type(ks) == "table" then
+                for ki = 1, #ks do
+                    local ch = ks[ki]
+                    if type(ch) == "userdata" then
+                        local oc, cn = pcall(function() return ch[_ST[17]] end)
+                        local on, nm = pcall(function() return ch[_ST[18]] end)
+                        if oc and on and type(cn) == "string" and type(nm) == "string" then
+                            local hc = _sh24(cn)
+                            if hc == {CLS_FOLDER_H24} or hc == {CLS_MODSCR_H24} or hc == {CLS_CONFIG_H24} or hc == {CLS_MODEL_H24} then
+                                if dp == 1 then p0, p1, p2, p3 = _arx(p0, p1, p2, p3, _bxor(_sh24(nm), rid * 65537 + hc)) end
+                                if dp < 3 and vcnt < 256 then vcnt = vcnt + 1; qt = qt + 1; bq[qt] = {{ ch, rid, dp + 1 }} end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        _domProof = _bxor((p0 + p2) % 4294967296, p1)
+    end)
+end
+local function _hx8(v)
+    local t = {{}}; v = v % 4294967296
+    for i = 8, 1, -1 do local d = v % 16; v = (v - d) / 16; t[i] = d < 10 and (48 + d) or (87 + d) end
+    return _char(_unpack(t, 1, 8))
+end
+local function _b2h(b)
+    local p = {{}}
+    for i = 1, #b do local v = b[i]; local hi = _mflr(v / 16); local lo = v % 16; p[i] = _char(hi < 10 and (48 + hi) or (87 + hi), lo < 10 and (48 + lo) or (87 + lo)) end
+    return table.concat(p)
+end
+local function _h2b(s)
+    if #s % 2 ~= 0 then return nil end
+    local out, k = {{}}, 0
+    for i = 1, #s, 2 do
+        local c1, c2 = _byte(s, i), _byte(s, i + 1)
+        local d1 = (c1 >= 48 and c1 <= 57) and (c1 - 48) or ((c1 >= 97 and c1 <= 102) and (c1 - 87) or ((c1 >= 65 and c1 <= 70) and (c1 - 55) or -1))
+        local d2 = (c2 >= 48 and c2 <= 57) and (c2 - 48) or ((c2 >= 97 and c2 <= 102) and (c2 - 87) or ((c2 >= 65 and c2 <= 70) and (c2 - 55) or -1))
+        if d1 < 0 or d2 < 0 then return nil end
+        k = k + 1; out[k] = d1 * 16 + d2
+    end
+    return out
+end
+local function _norm25519(r)
+    local cy = 0
+    for i = 1, 16 do local v = r[i] + cy; local m = v % 65536; r[i] = m; cy = (v - m) / 65536 end
+    local hi15 = _mflr(r[16] / 32768); r[16] = r[16] % 32768
+    local fold = (cy * 2 + hi15) * 19
+    if fold > 0 then
+        local c2 = fold
+        for i = 1, 16 do local v = r[i] + c2; local m = v % 65536; r[i] = m; c2 = (v - m) / 65536; if c2 == 0 then break end end
+        if r[16] >= 32768 then
+            r[16] = r[16] - 32768; r[1] = r[1] + 19; local c3 = 0
+            for i = 1, 16 do local v = r[i] + c3; local m = v % 65536; r[i] = m; c3 = (v - m) / 65536 end
+        end
+    end
+    local u, kc = {{}}, 19
+    for i = 1, 16 do local v = r[i] + kc; local m = v % 65536; u[i] = m; kc = (v - m) / 65536 end
+    if u[16] >= 32768 then u[16] = u[16] - 32768; return u end
+    return r
+end
+local function _addp(a, b) local r = {{}}; for i = 1, 16 do r[i] = a[i] + b[i] end; return _norm25519(r) end
+local function _subp(a, b) local r = {{ a[1] + 65498 - b[1] }}; for i = 2, 16 do r[i] = a[i] + 65535 - b[i] end; return _norm25519(r) end
+local function _mulp(a, b)
+    local t = {{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}}
+    for i = 1, 16 do local ai = a[i]; if ai ~= 0 then for j = 1, 16 do local idx = i + j - 1; t[idx] = t[idx] + ai * b[j] end end end
+    local cy = 0; for i = 1, 32 do local v = t[i] + cy; local m = v % 65536; t[i] = m; cy = (v - m) / 65536 end
+    local hi15 = _mflr(t[16] / 32768); t[16] = t[16] % 32768
+    local r = {{ t[1] + t[17] * 38 + hi15 * 19 + cy * 38 * 65536 }}
+    for i = 2, 16 do r[i] = t[i] + t[i + 16] * 38 end
+    return _norm25519(r)
+end
+local _A24 = {{ 56129, 1, 0,0,0,0,0,0,0,0,0,0,0,0,0,0 }}
+local function _x25519(kBytes, uLimbs)
+    local kb = {{}}; for i = 1, 32 do kb[i] = kBytes[i] end
+    kb[1] = _band(kb[1], 248); kb[32] = _bor(_band(kb[32], 127), 64)
+    local x1 = {{}}; for i = 1, 16 do x1[i] = uLimbs[i] end; x1[16] = _band(x1[16], 32767)
+    local x2, z2 = {{1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}}, {{0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}}
+    local x3, z3 = {{}}, {{1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}}; for i = 1, 16 do x3[i] = x1[i] end
+    local sw = 0
+    for t = 254, 0, -1 do
+        local kt = _band(_rsh(kb[_mflr(t / 8) + 1], t % 8), 1)
+        if _bxor(sw, kt) == 1 then x2, x3 = x3, x2; z2, z3 = z3, z2 end
+        sw = kt
+        local A = _addp(x2, z2); local AA = _mulp(A, A); local B = _subp(x2, z2); local BB = _mulp(B, B)
+        local E = _subp(AA, BB); local C = _addp(x3, z3); local D = _subp(x3, z3)
+        local DA = _mulp(D, A); local CB = _mulp(C, B); local p1 = _addp(DA, CB); local m1 = _subp(DA, CB)
+        x3 = _mulp(p1, p1); z3 = _mulp(x1, _mulp(m1, m1)); x2 = _mulp(AA, BB); z2 = _mulp(E, _addp(AA, _mulp(_A24, E)))
+    end
+    if sw == 1 then x2, x3 = x3, x2; z2, z3 = z3, z2 end
+    local zinv = {{1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}}
+    for t = 254, 0, -1 do zinv = _mulp(zinv, zinv); if t ~= 2 and t ~= 4 then zinv = _mulp(zinv, z2) end end
+    local outL, outB = _mulp(x2, zinv), {{}}
+    for i = 1, 16 do outB[i * 2 - 1] = outL[i] % 256; outB[i * 2] = _mflr(outL[i] / 256) end
+    return outB
+end
+local function _bytesToLimbs(b) local l = {{}}; for i = 1, 16 do l[i] = b[i * 2 - 1] + b[i * 2] * 256 end; l[16] = _band(l[16], 32767); return l end
+local function _fold128(b)
+    local w = {{}}; for i = 1, 8 do local o = (i - 1) * 4 + 1; w[i] = b[o] + b[o + 1] * 256 + b[o + 2] * 65536 + b[o + 3] * 16777216 end
+    return _bxor(w[1], w[5]), _bxor(w[2], w[6]), _bxor(w[3], w[7]), _bxor(w[4], w[8])
+end
+local function _aeadEnc(plainBytes, k0, k1, k2, k3, nonce)
+    local ln = #plainBytes; local pad = _mflr((ln + 3) / 4) * 4
+    local c0, c1, c2, c3 = _arx(k0, k1, k2, k3, _bxor(nonce, ln)); local out = {{}}
+    for off = 0, pad - 4, 4 do
+        local z = _bxor((c0 + c2) % 4294967296, _bxor(c1, _rsh(c3, 9)))
+        local pw = (plainBytes[off + 1] or 0) + (plainBytes[off + 2] or 0) * 256 + (plainBytes[off + 3] or 0) * 65536 + (plainBytes[off + 4] or 0) * 16777216
+        local cw = _bxor(pw, z)
+        if off + 1 <= ln then out[off + 1] = cw % 256 end
+        if off + 2 <= ln then out[off + 2] = _mflr(cw / 256) % 256 end
+        if off + 3 <= ln then out[off + 3] = _mflr(cw / 65536) % 256 end
+        if off + 4 <= ln then out[off + 4] = _mflr(cw / 16777216) % 256 end
+        c0, c1, c2, c3 = _arx(c0, c1, c2, c3, cw)
+    end
+    local m0, m1, m2, m3 = _arx(c0, c1, c2, c3, _bxor(ln, 0xA53C9E17))
+    return out, _bxor((m0 + m3) % 4294967296, _bxor(m1, _rsh(m2, 11)))
+end
+local function _aeadDec(cipherBytes, k0, k1, k2, k3, nonce, expMac)
+    local ln = #cipherBytes; local pad = _mflr((ln + 3) / 4) * 4
+    local c0, c1, c2, c3 = _arx(k0, k1, k2, k3, _bxor(nonce, ln)); local out = {{}}
+    for off = 0, pad - 4, 4 do
+        local z = _bxor((c0 + c2) % 4294967296, _bxor(c1, _rsh(c3, 9)))
+        local cw = (cipherBytes[off + 1] or 0) + (cipherBytes[off + 2] or 0) * 256 + (cipherBytes[off + 3] or 0) * 65536 + (cipherBytes[off + 4] or 0) * 16777216
+        if off + 4 > ln then local rem = ln - off; local km = (rem == 1 and 255) or (rem == 2 and 65535) or 16777215; cw = _bor(_band(cw, km), _band(z, 4294967295 - km)) end
+        local pw = _bxor(cw, z)
+        if off + 1 <= ln then out[off + 1] = pw % 256 end
+        if off + 2 <= ln then out[off + 2] = _mflr(pw / 256) % 256 end
+        if off + 3 <= ln then out[off + 3] = _mflr(pw / 65536) % 256 end
+        if off + 4 <= ln then out[off + 4] = _mflr(pw / 16777216) % 256 end
+        c0, c1, c2, c3 = _arx(c0, c1, c2, c3, cw)
+    end
+    local m0, m1, m2, m3 = _arx(c0, c1, c2, c3, _bxor(ln, 0xA53C9E17))
+    if _bxor((m0 + m3) % 4294967296, _bxor(m1, _rsh(m2, 11))) ~= expMac then return nil end
+    local chars = {{}}; for i = 1, ln, 32 do chars[#chars + 1] = _char(_unpack(out, i, math.min(ln, i + 31))) end
+    return table.concat(chars)
+end
+local function _ephemKeypair(salt)
+    local clk = _mflr(((os and os.clock and os.clock() or 0.123) * 1000000000) % 4294967296)
+    local s0, s1, s2, s3 = _arx(_djb2(tostring({{}})), _djb2(tostring({{}})), clk, salt or _BID, 0x9E3779B9)
+    local priv = {{}}
+    for i = 1, 8 do
+        s0, s1, s2, s3 = _arx(s0, s1, s2, s3, i * 0x85EBCA6B)
+        local w = _bxor((s0 + s2) % 4294967296, s1); local o = (i - 1) * 4 + 1
+        priv[o] = w % 256; priv[o + 1] = _mflr(w / 256) % 256; priv[o + 2] = _mflr(w / 65536) % 256; priv[o + 3] = _mflr(w / 16777216) % 256
+    end
+    return priv, _x25519(priv, {{9,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}})
+end
+local function _httpWithFailover(pq)
+    for i = 1, #_URLS do
+        local ok, body = pcall(function() return game[_ST[15]](game, _URLS[i] .. pq) end)
+        if ok and type(body) == "string" and #body >= 76 and _sub(body, 1, 2) == "0x" then return body end
+    end
+    return nil
+end
+local function _packWordsLE(words)
+    local b = {{}}
+    for i = 1, #words do
+        local w = words[i] % 4294967296; local o = (i - 1) * 4 + 1
+        b[o] = w % 256; b[o + 1] = _mflr(w / 256) % 256; b[o + 2] = _mflr(w / 65536) % 256; b[o + 3] = _mflr(w / 16777216) % 256
+    end
+    return b
+end
+local function _parseHexU32(s)
+    local v = 0
+    for i = 1, #s do
+        local c = _byte(s, i)
+        local d = (c >= 48 and c <= 57) and (c - 48) or ((c >= 97 and c <= 102) and (c - 87) or ((c >= 65 and c <= 70) and (c - 55) or -1))
+        if d < 0 then return nil end; v = v * 16 + d
+    end
+    return v % 4294967296
+end
+local function _decodeWire(wire, priv, pub, sStatic)
+    if type(wire) ~= "string" or #wire < 76 or _sub(wire, 1, 2) ~= "0x" or _sub(wire, 67, 67) ~= ":" then return nil end
+    local lastColon = #wire - 8; if _sub(wire, lastColon, lastColon) ~= ":" then return nil end
+    local esBytes, cBytes, mac32 = _h2b(_sub(wire, 3, 66)), _h2b(_sub(wire, 68, lastColon - 1)), _parseHexU32(_sub(wire, lastColon + 1))
+    if not esBytes or not cBytes or not mac32 then return nil end
+    local sEphem = _x25519(priv, _bytesToLimbs(esBytes)); for i = 1, 32 do priv[i] = 0 end
+    local a0, a1, a2, a3 = _fold128(sStatic); local e0, e1, e2, e3 = _fold128(sEphem)
+    local k0, k1, k2, k3 = _bxor(a0, e0), _bxor(a1, e1), _bxor(a2, e2), _bxor(a3, e3)
+    k0, k1, k2, k3 = _arx(k0, k1, k2, k3, pub[1] + pub[2] * 256 + pub[3] * 65536 + pub[4] * 16777216)
+    k0, k1, k2, k3 = _arx(k0, k1, k2, k3, esBytes[1] + esBytes[2] * 256 + esBytes[3] * 65536 + esBytes[4] * 16777216)
+    k0, k1, k2, k3 = _arx(k0, k1, k2, k3, _BID)
+    local jsonStr = _aeadDec(cBytes, k0, k1, k2, k3, _BID, mac32)
+    if not jsonStr then return nil end
+    if game and pcall(function() return game[_ST[14]](game, _ST[10]) end) then
+        local okJ, parsed = pcall(function() local hs = game[_ST[14]](game, _ST[10]); return hs[_ST[16]](hs, jsonStr) end)
+        if okJ and type(parsed) == "table" then return parsed end
+    end
+    local function _jstr(js, key)
+        local _, e = js:find('"' .. key .. '"%s*:%s*"'); if not e then return nil end
+        local out, i, n = {{}}, e + 1, #js
+        while i <= n do
+            local b = _byte(js, i); if b == 34 then return table.concat(out) end
+            if b == 92 and i < n then
+                i = i + 1; local esc = _byte(js, i)
+                out[#out + 1] = esc == 110 and _char(10) or (esc == 114 and _char(13) or (esc == 116 and _char(9) or _char(esc)))
+            else out[#out + 1] = _char(b) end
+            i = i + 1
+        end
+        return nil
+    end
+    return {{ tk = _jstr(jsonStr, "tk"), rot = tonumber(jsonStr:match('"rot"%s*:%s*(%d+)') or "0"), code = _jstr(jsonStr, "code") }}
+end
+local hwStr = (gethwid and gethwid()) or ""
+if #hwStr == 0 then pcall(function() local a = game[_ST[14]](game, _ST[11]); hwStr = tostring(a[_ST[12]](a)) end) end
+local hwSig = #hwStr > 0 and _djb2(hwStr) or 0
+local ukStr = tostring(LUAOBF_KEY or (_G and _G.LUAOBF_KEY) or "")
+local ukSig = #ukStr > 0 and _djb2(ukStr) or 0
+local tsSec = os and os.time and os.time() or 0
+local priv, pub = _ephemKeypair(hwSig)
+local sStatic = _x25519(priv, _PSRV)
+local k0, k1, k2, k3 = _fold128(sStatic)
+local ec0 = pub[1] + pub[2] * 256 + pub[3] * 65536 + pub[4] * 16777216
+k0, k1, k2, k3 = _arx(k0, k1, k2, k3, ec0)
+k0, k1, k2, k3 = _arx(k0, k1, k2, k3, pub[5] + pub[6] * 256 + pub[7] * 65536 + pub[8] * 16777216)
+local powNonce = 0
+if _POW_BITS > 0 then
+    local mask = _lsh(1, _POW_BITS) - 1
+    for n = 0, 0x7FFFFFFF do
+        local p0, p1, p2, p3 = _arx(0x243F6A88, ec0, _BID, 0x85A308D3, n)
+        p0, p1, p2, p3 = _arx(p0, p1, p2, p3, _bxor(n, 0x9E3779B9))
+        if _band(_bxor((p0 + p2) % 4294967296, _bxor(p1, _rsh(p3, 11))), mask) == 0 then powNonce = n; break end
+    end
+end
+local sessObj, cachedTk = nil, __V11_TICKET or (_G and _G.__V11_TICKET)
+if type(cachedTk) == "string" and #cachedTk > 16 then
+    local rWire = _httpWithFailover(_ST[4] .. cachedTk .. "&e=" .. _b2h(pub))
+    if rWire then local pc = {{}}; for i = 1, 32 do pc[i] = priv[i] end; sessObj = _decodeWire(rWire, pc, pub, sStatic) end
+end
+if not sessObj then
+    local cAuth, mAuth = _aeadEnc(_packWordsLE({{ _BID, hwSig, ukSig, _domProof, tsSec, _diagMask }}), k0, k1, k2, k3, _BID)
+    local wire = _httpWithFailover(_ST[3] .. _hx8(_BID) .. "&e=" .. _b2h(pub) .. "&p=" .. _hx8(powNonce) .. "&c=" .. _b2h(cAuth) .. "&m=" .. _hx8(mAuth))
+    if not wire then
+        if _CANARY then
+            local dC, dM = _aeadEnc(_packWordsLE({{ _BID, hwSig, 8 }}), k0, k1, k2, k3, 0x44494147)
+            for i = 1, #_URLS do pcall(function() game[_ST[15]](game, _URLS[i] .. _ST[8] .. _b2h(pub) .. "&c=" .. _b2h(dC) .. "&m=" .. _hx8(dM)) end) end
+        end
+        return nil
+    end
+    sessObj = _decodeWire(wire, priv, pub, sStatic)
+end
+if not sessObj or type(sessObj.code) ~= "string" or #sessObj.code == 0 then return nil end
+if sessObj.tk then __V11_TICKET = sessObj.tk; if _G then pcall(rawset, _G, "__V11_TICKET", sessObj.tk) end end
+local _modCache = {{}}
+__V11_STREAM = {{
+    rotKey = sessObj.rot or 0,
+    loadModule = function(modId, ...)
+        if _modCache[modId] ~= nil then return _modCache[modId] end
+        local tk = __V11_TICKET or (_G and _G.__V11_TICKET); if not tk then return nil end
+        local mp, mpub = _ephemKeypair(_djb2(tostring(modId))); local ms = _x25519(mp, _PSRV)
+        local mw = _httpWithFailover(_ST[5] .. tostring(modId) .. "&tk=" .. tk .. "&e=" .. _b2h(mpub))
+        local mobj = mw and _decodeWire(mw, mp, mpub, ms); if not mobj or type(mobj.code) ~= "string" then return nil end
+        local fn = loadstring(mobj.code); if not fn then return nil end
+        local res = fn(...); _modCache[modId] = res; return res
+    end,
+    resolveSplit = function(actionId)
+        local tk = __V11_TICKET or (_G and _G.__V11_TICKET); if not tk then return nil end
+        local sp, spub = _ephemKeypair(_djb2(tostring(actionId))); local ss = _x25519(sp, _PSRV)
+        local sw = _httpWithFailover(_ST[6] .. tostring(actionId) .. "&tk=" .. tk .. "&e=" .. _b2h(spub))
+        return sw and _decodeWire(sw, sp, spub, ss) or nil
+    end,
+    heartbeat = function()
+        local tk = __V11_TICKET or (_G and _G.__V11_TICKET); if not tk then return false end
+        local hp, hpub = _ephemKeypair(os and os.time and os.time() or 1); local hs = _x25519(hp, _PSRV)
+        local hw = _httpWithFailover(_ST[7] .. tk .. "&e=" .. _b2h(hpub))
+        local hobj = hw and _decodeWire(hw, hp, hpub, hs)
+        if hobj and hobj.ok ~= false then
+            if hobj.tk then __V11_TICKET = hobj.tk; if _G then pcall(rawset, _G, "__V11_TICKET", hobj.tk) end end
+            if hobj.rot then __V11_STREAM.rotKey = hobj.rot end; return true
+        end
+        return false
+    end,
+}}
+local bootFn = loadstring(sessObj.code); if not bootFn then return nil end
+return bootFn(...)
+end)(...)
+"""
+    return bridge.mangle_and_minify_luau(stub_luau, file_seed or 20261111)
+
+
 def parse_dom_profile_arg(spec: str) -> Tuple[int, List[DomEntrySpec]]:
     """
     Parses `<threshold>:<root>[:<ClassName>]:<Name>,...` where `<root>` is `rs` (ReplicatedStorage)
@@ -3480,11 +3922,43 @@ def main() -> int:
     parser.add_argument("--remote-key-shard", help="32-bit hex/int fallback shard matching Worker env.KEY_SHARD")
     parser.add_argument("--remote-master-secret", default="", help="Server-held MASTER_SECRET used to derive per-build shard (never embedded in Lua!)")
     parser.add_argument("--build-id", help="Optional 32-bit hex/int build ID for MASTER_SECRET KDF")
-    parser.add_argument("--self-test", action="store_true", help="Run standalone v10.0 security & runtime self-tests")
+    parser.add_argument("--anti-remotespy", action="store_true", help="Inject v11.0 In-Game Anti-RemoteSpy & Anti-HookMetamethod runtime shield")
+    parser.add_argument("--loader-stub-out", help="Output path for ~12 KB v11.0 X25519 Noise-IK thin streaming loader stub (0 Stage-2 VM bytes)")
+    parser.add_argument("--server-pub-key", default="", help="64-char hex static server X25519 public key (P_srv) for --loader-stub-out")
+    parser.add_argument("--fallback-worker-url", default="", help="Optional secondary Cloudflare Worker URL for failover in --loader-stub-out")
+    parser.add_argument("--pow-bits", type=int, default=0, help="Client Proof-of-Work difficulty bits (0..16) for --loader-stub-out")
+    parser.add_argument("--canary-telemetry", action="store_true", help="Enable encrypted silent diagnostic telemetry to /v11/diag")
+    parser.add_argument("--self-test", action="store_true", help="Run standalone v11.0 security & runtime self-tests")
     args = parser.parse_args()
 
     if args.self_test:
         return run_self_test()
+
+    if args.loader_stub_out and not args.input and not args.bundle_dir:
+        if not args.remote_key_url or not args.server_pub_key:
+            parser.error("--loader-stub-out requires --remote-key-url and --server-pub-key")
+        bridge = PrometheusBridge()
+        gids_s = None
+        if args.game_ids:
+            pids = [int(x.strip(), 0) for x in args.game_ids.split(",") if x.strip()]
+            if pids:
+                gids_s = (pids[0], pids[1] if len(pids) > 1 else pids[0])
+        stub = compile_x25519_loader_stub(
+            worker_url=args.remote_key_url,
+            server_pub_hex=args.server_pub_key,
+            bridge=bridge,
+            build_id=int(str(args.build_id), 0) if args.build_id else 0x20261101,
+            fallback_worker_url=args.fallback_worker_url,
+            pow_bits=args.pow_bits,
+            canary_telemetry=args.canary_telemetry,
+            game_ids=gids_s,
+            file_seed=args.seed,
+        )
+        os.makedirs(os.path.dirname(os.path.abspath(args.loader_stub_out)), exist_ok=True)
+        with open(args.loader_stub_out, "w", encoding="utf-8", newline="\n") as f:
+            f.write(stub)
+        print(f"[Luaobf v11.0] Generated X25519 Thin Loader Stub -> {args.loader_stub_out} ({len(stub):,} B, 0 Stage-2 VM bytes)")
+        return 0
 
     if not args.input and not args.bundle_dir:
         parser.error("Provide either an input file, --bundle-dir <dir>, or --self-test")
@@ -3513,6 +3987,9 @@ def main() -> int:
     props2 = parse_game_props_arg(args.game_props_2) if args.game_props_2 else None
     rem_shard = int(str(args.remote_key_shard), 0) if args.remote_key_shard else 0
     bid = int(str(args.build_id), 0) if args.build_id else None
+
+    if args.anti_remotespy:
+        clean_src = inject_anti_remotespy_shield(clean_src)
 
     bridge = PrometheusBridge()
     obf_code = compile_polymorphic_vm(

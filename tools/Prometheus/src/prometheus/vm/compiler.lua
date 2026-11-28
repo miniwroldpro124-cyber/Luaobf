@@ -1,9 +1,10 @@
--- v10.0 Prometheus VM Compiler:
+-- v11.0 Prometheus VM Compiler:
 --  * Scoped AST lowering + uncaptured-local register borrowing + rotated FORLOOP numeric loops
 --  * True native Luau LPH_NO_VIRTUALIZE passthrough (`rootProto.nativeSources` + `proto.nativeId`)
 --  * Basic-block peephole optimization + 16 jump-safe hot-loop pair & triple super-instructions
 --  * Selective 3-tier CFG basic-block physical permutation + algebraic/quadratic-residue/parity opaque predicates
---  * Per-build randomized ARX/LCG basic-block rolling `_vst` + join-only `VSTMIX` + `proto.vstMap` & `proto.constVst`
+--  * Path-sensitive polyglot `_cbuf` bytecode (`proto.fetchVst`, `proto.polyglotCount`, `proto.polyglotTargets`)
+--    with dual-view opaque-false live-block edges (`_polyDelta`) + per-build ARX/LCG rolling `_vst`
 local Ast = require('prometheus.ast')
 local analyze = require('prometheus.vm.analysis')
 local opcodes = require('prometheus.vm.opcodes')
@@ -329,11 +330,15 @@ local function scrambleCFG(proto)
         end
     end
 
-    -- Inject dead decoy block + 2-register algebraic/number-theoretic opaque predicate selectively on core branching functions
-    local injectOpaque = (tier == 'full' and count >= 22 and count <= 150 and #blocks >= 2)
+    -- Inject path-sensitive polyglot opaque-false edges (targeting existing live blocks with `_polyDelta`)
+    -- and optional dead decoy blocks on `"full"` tier functions.
+    local canPolyglot = (tier == 'full' and #blocks >= 3)
+    local injectOpaque = canPolyglot or (tier == 'full' and count >= 22 and count <= 150 and #blocks >= 2)
     local rA, rB
     local c1, c2, c3, c4
     local deadCount = 0
+    local maxPredicates = 0
+    local polyPredicates = 0
     local realCount = #splitBlocks
 
     if injectOpaque then
@@ -347,7 +352,27 @@ local function scrambleCFG(proto)
         c3 = addConst(3)
         c4 = addConst(4)
 
-        deadCount = 1
+        if canPolyglot then
+            if count >= 32 and count <= 150 then
+                maxPredicates = 2
+                if math.random(1, 2) == 1 then
+                    polyPredicates = 2
+                    deadCount = 0
+                else
+                    polyPredicates = 1
+                    deadCount = 1
+                end
+            else
+                maxPredicates = 1
+                polyPredicates = 1
+                deadCount = 0
+            end
+        else
+            maxPredicates = 1
+            polyPredicates = 0
+            deadCount = 1
+        end
+
         for _ = 1, deadCount do
             local dKind = math.random(1, 3)
             local dk = addConst(math.random(19, 4093))
@@ -412,18 +437,52 @@ local function scrambleCFG(proto)
         return id
     end
 
+    local usedPolyTargets = {}
+    local function pickPolyTarget(curBid)
+        local fresh, all = {}, {}
+        for tid = 2, realCount do
+            if tid ~= curBid then
+                all[#all + 1] = tid
+                if not usedPolyTargets[tid] then
+                    fresh[#fresh + 1] = tid
+                end
+            end
+        end
+        local pool = (#fresh > 0) and fresh or all
+        local chosen = pool[math.random(1, #pool)]
+        usedPolyTargets[chosen] = true
+        return chosen
+    end
+
+    local function randomOddPolyDelta()
+        local hiByte = math.random(1, 255)
+        local loOdd = math.random(0, 127) * 2 + 1
+        return hiByte * 256 + loOdd
+    end
+
     local emitted = {}
     local blockStartPc = {}
     local predicatesEmitted = 0
-    local maxPredicates = deadCount
+    local polyEmitted = 0
+    local midPos = math.max(2, math.ceil(#permIds / 2))
 
     for pos, bid in ipairs(permIds) do
         local sb = splitBlocks[bid]
         blockStartPc[bid] = #emitted + 1
 
-        if injectOpaque and not sb.isDead and predicatesEmitted < maxPredicates and (bid == 1 or pos == math.ceil(#permIds / 2)) then
+        if injectOpaque and not sb.isDead and predicatesEmitted < maxPredicates
+            and (bid == 1 or (predicatesEmitted >= 1 and pos >= midPos)) then
             predicatesEmitted = predicatesEmitted + 1
-            local dTarget = nextDeadId()
+            local usePoly = canPolyglot and (polyEmitted < polyPredicates or deadCount == 0)
+            local dTarget
+            local polyDelta = nil
+            if usePoly then
+                polyEmitted = polyEmitted + 1
+                dTarget = pickPolyTarget(bid)
+                polyDelta = randomOddPolyDelta()
+            else
+                dTarget = nextDeadId()
+            end
             local pKind = math.random(1, 3)
             if pKind == 1 then
                 local ck = addConst(math.random(41, 9973))
@@ -434,7 +493,7 @@ local function scrambleCFG(proto)
                 emitted[#emitted + 1] = {OP_LOAD, rB, c3}
                 emitted[#emitted + 1] = {OP_EQ, rA, rA, rB}
                 emitted[#emitted + 1] = {OP_CLEAR, rB}
-                emitted[#emitted + 1] = {OP_JTRUE, rA, 0, _targetId = dTarget}
+                emitted[#emitted + 1] = {OP_JTRUE, rA, 0, _targetId = dTarget, _polyDelta = polyDelta}
             elseif pKind == 2 then
                 local ck = addConst(math.random(37, 8191))
                 emitted[#emitted + 1] = {OP_LOAD, rA, ck}
@@ -445,7 +504,7 @@ local function scrambleCFG(proto)
                 emitted[#emitted + 1] = {OP_LOAD, rB, c1}
                 emitted[#emitted + 1] = {OP_LT, rA, rA, rB}
                 emitted[#emitted + 1] = {OP_CLEAR, rB}
-                emitted[#emitted + 1] = {OP_JFALSE, rA, 0, _targetId = dTarget}
+                emitted[#emitted + 1] = {OP_JFALSE, rA, 0, _targetId = dTarget, _polyDelta = polyDelta}
             else
                 local v1 = math.random(53, 4093)
                 local v2 = v1 + math.random(7, 509)
@@ -458,7 +517,7 @@ local function scrambleCFG(proto)
                 emitted[#emitted + 1] = {OP_LOAD, rB, c1}
                 emitted[#emitted + 1] = {OP_LT, rA, rA, rB}
                 emitted[#emitted + 1] = {OP_CLEAR, rB}
-                emitted[#emitted + 1] = {OP_JTRUE, rA, 0, _targetId = dTarget}
+                emitted[#emitted + 1] = {OP_JTRUE, rA, 0, _targetId = dTarget, _polyDelta = polyDelta}
             end
         end
 
@@ -517,7 +576,10 @@ local function assignRollingVst(proto, compileOpts)
     if nEmitted == 0 then
         proto.blockVst = {}
         proto.vstMap = {}
+        proto.fetchVst = {}
         proto.constVst = {}
+        proto.polyglotCount = 0
+        proto.polyglotTargets = 0
         return proto
     end
 
@@ -601,17 +663,23 @@ local function assignRollingVst(proto, compileOpts)
         end
     end
 
-    -- 4. Single forward pass: compute live `afterDisp` at every PC, patch edge convergence fixups
-    --    onto `JMP[3]`, `JTRUE[4]`/`JFALSE[4]`, `FORLOOP[5]`, and `VSTMIX[2]`, and populate `proto.vstMap` + `proto.constVst`!
+    -- 4. Single forward pass: record `fetchVst[pc]`, compute live `afterDisp` at every PC, patch edge convergence fixups
+    --    onto `JMP[3]`, `JTRUE[4]`/`JFALSE[4]` (with `_polyDelta` XOR on dual-view polyglot edges), `FORLOOP[5]`, and `VSTMIX[2]`,
+    --    and populate `proto.fetchVst`, `proto.vstMap`, `proto.constVst`, `proto.polyglotCount` & `proto.polyglotTargets`!
+    local fetchVst = {}
     local vstMap = {}
     local constVst = {}
     local seenConstIdx = {}
+    local rawBranchTargets = {}
+    local branchPolyDeltas = {}
+    local polyglotCount = 0
     local curVst = 0
 
     for pc = 1, nFinal do
         if blockVst[pc] ~= nil then
             curVst = blockVst[pc]
         end
+        fetchVst[pc] = curVst
         local afterDisp = stepVst(curVst)
         vstMap[pc] = afterDisp
         local vst16 = afterDisp % 65536
@@ -661,18 +729,31 @@ local function assignRollingVst(proto, compileOpts)
 
         if op == OP_JMP then
             local rawTarget = ins[2]
+            rawBranchTargets[pc] = rawTarget
             local targetState = blockVst[rawTarget] or 0
             ins[2] = bxor32(rawTarget, vst16)
             ins[3] = bxor32(afterDisp, targetState)
             curVst = afterDisp
         elseif op == OP_JFALSE or op == OP_JTRUE then
             local rawTarget = ins[3]
+            rawBranchTargets[pc] = rawTarget
             local targetState = blockVst[rawTarget] or 0
             ins[3] = bxor32(rawTarget, vst16)
-            ins[4] = bxor32(afterDisp, targetState)
+            local polyDelta = ins._polyDelta
+            if polyDelta ~= nil then
+                assert(polyDelta >= 1 and polyDelta <= 65535 and (polyDelta % 2) == 1 and (polyDelta % 256) ~= 0,
+                    'Invalid polyDelta on polyglot branch')
+                ins[4] = bxor32(bxor32(afterDisp, targetState), polyDelta)
+                ins._polyDelta = nil
+                branchPolyDeltas[pc] = polyDelta
+                polyglotCount = polyglotCount + 1
+            else
+                ins[4] = bxor32(afterDisp, targetState)
+            end
             curVst = afterDisp
         elseif op == OP_FORLOOP then
             local rawTarget = ins[4]
+            rawBranchTargets[pc] = rawTarget
             local targetState = blockVst[rawTarget] or 0
             ins[4] = bxor32(rawTarget, vst16)
             ins[5] = bxor32(afterDisp, targetState)
@@ -686,6 +767,29 @@ local function assignRollingVst(proto, compileOpts)
         end
     end
 
+    -- 5. Verify v11.0 path-sensitive `fetchVst` convergence invariants across all fallthrough & branch edges.
+    assert(fetchVst[1] == 0, 'v11 fetchVst invariant violated at PC 1')
+    for pc = 1, nFinal do
+        local ins = finalCode[pc]
+        local op = ins[1]
+        local afterDisp = vstMap[pc]
+        if pc < nFinal and op ~= OP_JMP and (not isTerminal[op]) then
+            local ftVst = (op == OP_VSTMIX) and bxor32(afterDisp, ins[2]) or afterDisp
+            assert(ftVst == fetchVst[pc + 1], 'v11 fallthrough fetchVst invariant violated at PC ' .. tostring(pc))
+        end
+        local rawTarget = rawBranchTargets[pc]
+        if rawTarget ~= nil and rawTarget >= 1 and rawTarget <= nFinal then
+            assert(blockVst[rawTarget] ~= nil and blockVst[rawTarget] == fetchVst[rawTarget],
+                'v11 branch target fetchVst leader invariant violated at PC ' .. tostring(pc))
+            local fixup = (op == OP_JMP and ins[3]) or (op == OP_FORLOOP and ins[5]) or ins[4]
+            local expectedAfterBranch = branchPolyDeltas[pc]
+                and bxor32(fetchVst[rawTarget], branchPolyDeltas[pc])
+                or fetchVst[rawTarget]
+            assert(bxor32(afterDisp, fixup) == expectedAfterBranch,
+                'v11 branch fixup fetchVst invariant violated at PC ' .. tostring(pc))
+        end
+    end
+
     for i = 1, #proto.constants do
         if constVst[i] == nil then
             rngState = stepPrng32(rngState, vstMul, vstInc)
@@ -695,8 +799,11 @@ local function assignRollingVst(proto, compileOpts)
 
     proto.code = finalCode
     proto.blockVst = blockVst
+    proto.fetchVst = fetchVst
     proto.vstMap = vstMap
     proto.constVst = constVst
+    proto.polyglotCount = polyglotCount
+    proto.polyglotTargets = polyglotCount
     return proto
 end
 

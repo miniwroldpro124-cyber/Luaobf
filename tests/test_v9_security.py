@@ -144,7 +144,7 @@ def test_universal_luau_and_lua51(bridge: obf.PrometheusBridge) -> None:
         res_b = rt.eval(f"assert(loadstring({banner_code!r}, '={target}_banner'))")()
         assert res_b["fast_v"] == 49 and res_b["jitted"] == 820
         # Verify multi-line beautifying fails closed!
-        beaut_code = code.replace(";", ";\n", 45)
+        beaut_code = code.replace(" end ", " end\n", 25).replace(" then ", " then\n", 25)
         assert rt.eval(f"assert(loadstring({beaut_code!r}, '={target}_beaut'))")() is None
     print("[PASS] 2/6 Universal Luau & Lua 5.1 Dual-VM + Packed Buffer + Native LPH_NO_VIRTUALIZE + Relative Line-Delta")
 

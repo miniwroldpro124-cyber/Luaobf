@@ -1,5 +1,5 @@
--- v10.0 Stage-2 VM Runtime Builder:
---  * Packed 20-byte Luau `buffer` Bytecode Execution (`__UPV_BRU32__`) -> ZERO instruction tables on heap
+-- v11.0 Stage-2 VM Runtime Builder:
+--  * Path-Sensitive Polyglot 20-byte Luau `buffer` Bytecode (`_cbuf` + live `_vst % 65536` coupled `_im`)
 --  * Fused `FORLOOP` + `CLEAR2`/`CLEAR3` + `LOAD_*_CLR` Super-Instructions + Single-Turn Cluster Chaining
 --  * True Native Luau `LPH_NO_VIRTUALIZE` Passthrough (`_native_fns[nativeId]`, zero `loadstring`, zero wrapper)
 --  * 5-Way Polymorphic 32-Bit MBA Unmasking (`__UPV_BOR__`, `_band`, `_bxor`, `+`, `-`) with single-eval fetch
@@ -993,14 +993,14 @@ end]=],
             loopLocalsInit = "local _cbuf, _arrs, _ikey, _jkey = code[1], code[2], code[0] or 0, code[-1] or 0"
             loopRegLocals = "local _base, _w0, opcode, a, b, c, d, x, y, z, _im, _hm_op, _q1, _q2"
             fetchOpcode = string.format(
-                "_base = (pc - 1) * 20; _im = _bxor(_ikey, (pc * %d) %% 65536); _w0 = __UPV_BRU32__(_cbuf, _base); pc = pc + 1; opcode = _op_perm[_bxor(_w0 %% 256, _im %% 256)]",
+                "_base = (pc - 1) * 20; _im = _bxor(_ikey, _bxor((pc * %d) %% 65536, _vst %% 128)); _w0 = __UPV_BRU32__(_cbuf, _base); pc = pc + 1; opcode = _op_perm[_bxor(_w0 %% 256, _im %% 256)]",
                 opts.pc_mul
             )
         else
             loopLocalsInit = "local _ikey, _jkey = code[0] or 0, code[-1] or 0"
             loopRegLocals = "local I, opcode, a, b, c, d, x, y, z, _im, _hm_op, _q1, _q2"
             fetchOpcode = string.format(
-                "I = code[pc]; _im = _bxor(_ikey, (pc * %d) %% 65536); pc = pc + 1; opcode = _op_perm[_bxor(I[1], _im %% 256)]",
+                "I = code[pc]; _im = _bxor(_ikey, _bxor((pc * %d) %% 65536, _vst %% 128)); pc = pc + 1; opcode = _op_perm[_bxor(I[1], _im %% 256)]",
                 opts.pc_mul
             )
         end

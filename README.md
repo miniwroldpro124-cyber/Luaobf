@@ -1,29 +1,25 @@
-# Luaobf v11.0 — Polymorphic Luau / Lua 5.1 Dual-VM Obfuscator & X25519 Edge Streaming Engine
+# Luaobf v11.2 — Polymorphic Luau / Lua 5.1 Dual-VM Obfuscator & X25519 Edge Streaming Engine
 
-**Luaobf v11.0** is a standalone two-stage polymorphic virtualizing obfuscator, multi-module bundler, and zero-static-bytecode Cloudflare Edge streaming platform for **Roblox Luau** and **Lua 5.1**, verified end-to-end on the **genuine native Roblox `luau` (`-O2 --codegen`) and `luau-compile` binaries**.
+**Luaobf v11.2** is a standalone two-stage polymorphic virtualizing obfuscator, multi-module bundler, and zero-static-bytecode Cloudflare Edge streaming platform for **Roblox Luau** and **Lua 5.1**, verified end-to-end with **RFC 7748 X25519**, **RFC 8439 ChaCha20**, **RFC 7693 BLAKE2s-128**, and native `luau` (`-O2 --codegen`) harnesses.
 
 ---
 
-## Key v11.0 Architecture Features
+## Key v11.2 Architecture Features
 
-### 1. X25519 (`Curve25519` RFC 7748) `Noise-IK` Streaming & ~12 KB Thin Loader Stub
-- **Zero Static Stage-2 Bytecode on GitHub (`--loader-stub-out`)**: Generates a ~12 KB single-line mangled loader stub with **0 bytes** of application modules or Stage-2 VM. Performs Stage-1 C-closure anti-hook checks, relative line-delta verification, Level-Order BFS DOM proof, Client Proof-of-Work (`PoW`), and RFC 7748 Curve25519 (`X25519`, $P = 2^{255}-19$, $A24 = 121665$) key agreement pinned to the static server public key $P_{\text{srv}}$.
-- **Cloudflare Edge Worker (`cf_key_worker.js`)**:
-  - **32-Shard Durable Object Anti-Replay (`gate-shard:00..1f`)** with **self-rescheduling `alarm()`** garbage collection (eliminating per-IP DO cold-start floods and memory leaks).
-  - **`/v11/init`** (Noise-IK first-packet auth + HWID/UserKey whitelist + PoW + 96-bit steganographic watermark), **`/v11/resume`** (fast `SessionTicket` server-hop rejoin), **`/v11/module`** (Lazy Remote Module Streaming), **`/v11/split`** (Split-Execution remote/action vault), **`/v11/heartbeat`** (3-minute rolling session-key rotation), and **`/v11/diag`** (silent encrypted canary telemetry).
-  - **Dual-Worker Failover** (`--fallback-worker-url`) for zero-downtime edge delivery.
+### 1. X25519 (`Curve25519` RFC 7748) `Noise-IK`, ChaCha20 + BLAKE2s-128 AEAD & Zero-`loadstring` Binary Streaming
+- **Stage-1 Wrapped Streaming Loader Stub (`--loader-stub-out`)**: Emits a single-line Stage-1/Stage-2 VM wrapped loader stub (~160 KB wrapped, or ~16 KB with `--no-wrap-stub`) with **0 bytes** of application logic on GitHub. Runs C-closure anti-hook checks, relative line-delta verification, Level-Order BFS DOM proof, BLAKE2s Client Proof-of-Work (`PoW`), 12-round BLAKE2s ephemeral RNG keygen, RFC 7748 Curve25519 (`X25519`) key agreement pinned to $P_{\text{srv}}$, and an embedded zero-`loadstring` Stage-2 binary runner (`__V11_VM_RUN`).
+- **Hardened Cloudflare Edge Worker (`cf_key_worker.js`)**:
+  - **RFC 8439 ChaCha20 + RFC 7693 BLAKE2s-128 Encrypt-then-MAC AEAD** (128-bit tags with constant-time compare + AAD), **128-bit BLAKE2s session tickets**, fail-closed `MASTER_SECRET` (`503` if unset), legacy `v10` MODP-256 route disabled by default (`ALLOW_LEGACY_V10="true"` opt-in), and `<= 300s` timestamp drift enforcement on `/v11/init`.
+  - **Full ACL & Immediate Revocation on ALL 5 Routes**: `BANNED_HWIDS`, `ALLOWED_HWIDS`, and `ALLOWED_USER_KEYS` enforced on `/v11/init`, `/v11/resume`, `/v11/module`, `/v11/split`, and `/v11/heartbeat`.
+  - **32-Shard Durable Object Anti-Replay (`gate-shard:00..1f`)** with self-rescheduling `alarm()` GC, action-filtered `/v11/split?act=<id>`, and Dual-Worker Failover (`--fallback-worker-url`).
 
-### 2. Polyglot Path-Sensitive Overlapping `_cbuf` Bytecode & Native `LPH_NO_VIRTUALIZE`
-- **Overlapping / Polyglot 20-Byte Luau `buffer` Bytecode (`_cbuf`)**: Couples `_cbuf` instruction & operand unmasking (`_im`) to the live path-sensitive rolling `_vst` at fetch time. Opaque-false conditional branches in `'full'`-tier functions jump into shared live physical PCs with perturbed `_vst`, causing the same 20 bytes in `_cbuf` to decode into two distinct valid instruction interpretations depending on control-flow history.
-- **Native `luau -O2 --codegen` Performance**: Measured directly on genuine `luau.exe -O2 --codegen`:
-  - **Stage-2 VM Throughput**: `~1.72M ops/sec`
-  - **True Native `LPH_NO_VIRTUALIZE`**: `~673.5M ops/sec` (zero `loadstring`, zero wrapper)
-  - **10,000-Closure Weak `_reg_closures` GC**: `+1.0 KiB` delta (zero memory leak)
+### 2. Polyglot Path-Sensitive `_cbuf` Bytecode, Runtime `OP_RSEED` & Native Luau `LPH_NO_VIRTUALIZE`
+- **Hardened Stage-2 VM (`_cbuf`)**: Flat 20-byte Luau `buffer` instruction storage, key-bound initial rolling `_vst` (`_k1v ^ _k3v ^ vst_init_mask`), runtime-bound `OP_RSEED` opaque predicates (`_pseed`/`_hsalt`/`_ln_base`), single-eval 2-tier polymorphic MBA unmasking, `table.create` register pre-allocation, `buffer.tostring` string decoding, and per-build `secrets.randbits(32)` polymorphism.
+- **Native `LPH_NO_VIRTUALIZE` with Full Luau Syntax**: Preserves Luau syntax (`+=`, `continue`, etc.) under `--target=luau` with zero `loadstring` and zero VM overhead.
 
-### 3. Level-Order BFS Preimage Quorum DOM (`Model` Support), 96-Bit Watermark Forensics & Anti-RemoteSpy
-- **Level-Order BFS Quorum DOM Scan**: Replaces DFS `vcnt < 256` (which could starve sibling folders inside giant `ReplicatedStorage` trees) with Level-Order BFS across `Folder`, `ModuleScript`, `Configuration`, and `Model` containers with early-exit quorum.
-- **96-Bit Authenticated HWID/UserKey Watermark & Forensics CLI (`watermark_forensics.py`)**: Embeds tamper-evident 96-bit `[wm0, wm1, wm2]` watermarks per session/user and extracts `(HWID, UserKey, BuildId)` from leaked dumps, plus Cloudflare secret/ACL update helpers.
-- **In-Game Anti-RemoteSpy & Anti-HookMetamethod Shield (`anti_remotespy.lua`, `--anti-remotespy`)**: Caches genuine C `FireServer` / `InvokeServer` via `cloneref`, verifies `getrawmetatable(game).__namecall` and `__index` against `debug.info(..., "sl") == "[C], -1"` + `iscclosure` + `isfunctionhooked`, and resolves Split-Exec descriptors.
+### 3. Deep Coupled 96-Bit Watermark Carrier (`--wm-carrier`) & Frozen Anti-RemoteSpy Shield
+- **Zero-Prefix Deep Watermarking**: Server never leaks plaintext `local _WM0=` headers or `"wm"` JSON fields. Embeds 96-bit BLAKE2s-authenticated `[wm0, wm1, wm2]` directly into Stage-2 `dummyFields` + `_vst` compensation (`--wm-carrier`) or 16-byte binary blob headers patched in-place — tampering any watermark byte corrupts decoding and fails closed.
+- **Frozen In-Game Anti-RemoteSpy Shield (`anti_remotespy.lua`, `--anti-remotespy`)**: Captures native C-closures (`FireServer`, `InvokeServer`, `GetService`, `FindFirstChild`) via `cloneref`, audits `getrawmetatable(game).__namecall` and `__index`, freezes `_Shield` via `table.freeze`, and keeps it local without `_G` exposure.
 
 ---
 
@@ -41,12 +37,12 @@
 python luaobf.py input.lua -o output.obf.lua --anti-remotespy
 ```
 
-### 2. Generate a ~12 KB X25519 (`Noise-IK`) Thin Streaming Loader Stub (0 Stage-2 Bytes on GitHub)
+### 2. Generate a Stage-1 Wrapped X25519 (`Noise-IK`) Streaming Loader Stub (0 App Bytes on GitHub)
 ```bash
 # 1) Derive static server X25519 keypair from your MASTER_SECRET
-python watermark_forensics.py gen-keypair --master-secret "YOUR_MASTER_SECRET"
+python watermark_forensics.py gen-keypair --secret "YOUR_MASTER_SECRET"
 
-# 2) Build ~12 KB thin loader stub with Dual-Worker failover + PoW
+# 2) Build wrapped loader stub with Dual-Worker failover + PoW + embedded __V11_VM_RUN
 python luaobf.py --loader-stub-out dist/loader.lua \
   --remote-key-url "https://primary.workers.dev" \
   --fallback-worker-url "https://backup.workers.dev" \
@@ -56,9 +52,9 @@ python luaobf.py --loader-stub-out dist/loader.lua \
   --build-id 0x20261101
 ```
 
-### 3. Extract Leaker Identity from a Dumped Script
+### 3. Extract Leaker Identity from a Leaked Script or Binary Blob
 ```bash
-python watermark_forensics.py extract leaked_dump.txt --master-secret "YOUR_MASTER_SECRET" --build-id 0x20261101
+python watermark_forensics.py extract leaked_dump.bin --secret "YOUR_MASTER_SECRET"
 ```
 
 ### 4. Run All Self-Tests, Benchmarks & Native `luau -O2 --codegen` Suite

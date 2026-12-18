@@ -48,7 +48,7 @@ local clusterDefs = {
     bin   = {'ADD', 'SUB', 'MUL', 'DIV', 'IDIV', 'MOD', 'POW', 'CONCAT'},
     rel   = {'LT', 'LE', 'GT', 'GE', 'EQ', 'NE'},
     una   = {'NOT', 'NEG', 'LEN'},
-    rd    = {'LOAD', 'LOADI', 'GLOBAL', 'GETUP', 'GETTABLE', 'GETCELL', 'MOVE'},
+    rd    = {'LOAD', 'LOADI', 'GLOBAL', 'GETUP', 'GETTABLE', 'GETCELL', 'MOVE', 'RSEED'},
     wr    = {'SETGLOBAL', 'SETUP', 'SETTABLE', 'SETCELL', 'TABLE'},
     br    = {'JMP', 'JTRUE', 'JFALSE'},
     call  = {'CALL', 'CALL0', 'CALL1', 'CALL2', 'CALL3'},
@@ -97,7 +97,7 @@ local Layout = {
 }
 Layout.__index = Layout
 
-function Layout.new(seed)
+function Layout.new(seed, opts)
     if seed ~= nil then
         math.randomseed(seed)
     end
@@ -230,7 +230,9 @@ function Layout.new(seed)
     end
 
     -- Polymorphic prototype table shape (8 real fields + 1..3 randomized dummy fields = 9..11 slots).
-    local dummyCount = math.random(1, 3)
+    local minDummies = (opts and opts.min_dummy_fields) or 1
+    if minDummies > 3 then minDummies = 3 end
+    local dummyCount = math.random(minDummies, 3)
     local totalSlots = #realFields + dummyCount
     local fieldSlots = {}
     for s = 1, totalSlots do fieldSlots[s] = s end

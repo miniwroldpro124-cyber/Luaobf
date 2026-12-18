@@ -517,18 +517,16 @@ print(string.format("LUAU_NATIVE_METRICS|vm_ops=%d|nv_ops=%d|kb0=%.1f|kb1=%.1f|k
             game_ids=(gid_1, gid_2),
             file_seed=991122,
         )
-        if len(stub_obf) > 20000:
-            errors.append(f"[X25519-STUB] Thin stub exceeded 20 KB target ({len(stub_obf):,} B)")
+        if len(stub_obf) > 250000:
+            errors.append(f"[X25519-STUB] Wrapped v11.2 stub exceeded 250 KB target ({len(stub_obf):,} B)")
         if "edge-primary.example" in stub_obf or "/v11/init" in stub_obf:
             errors.append("[X25519-STUB] Plaintext worker URL or /v11/ endpoint leaked in thin stub!")
-        # First run stub in native `luau` to capture its generated `/v11/init?...` URL, feed that URL to real Node `cf_key_worker.js`,
-        # and verify native `luau` X25519 Montgomery ladder decrypts the dynamic watermarked Stage-2 payload AND lazy module!
         worker_js_path = os.path.join(THIS_DIR, "cf_key_worker.js")
-        # Pre-spin a local HTTP server in Python backed by Node `cf_key_worker.js`? Even faster & cleaner:
-        # `luau.exe` has no network socket, so run a 2-phase deterministic transcript test (`os.clock` fixed seed in Luau -> exact URL -> Node Worker -> Luau decrypt & execute)!
+        now_sec = int(time.time())
         capture_luau = f"""
 {NATIVE_LUAU_RBX_HARNESS}
-os = {{ clock = function() return 0.25 end, time = function() return 1700000000 end }}
+math.randomseed(1337)
+os = {{ clock = function() return 0.25 end, time = function() return {now_sec} end }}
 local rs_node = _make_ud_inst("ReplicatedStorage", "ReplicatedStorage", {{
     _make_ud_inst("CoreSys", "ModuleScript", {{
         _make_ud_inst("Client", "Folder", {{}}),

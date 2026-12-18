@@ -10,7 +10,7 @@ local Layout = require("prometheus.vm.layout")
 local Runtime = {}
 
 local baseBodies = {
-    -- Unified Read Cluster (`rd`: 7 ops, 100% AST-identical leaves)
+    -- Unified Read Cluster (`rd`: 8 ops, 100% AST-identical leaves)
     LOAD      = [==[_d_op = 1; _hm_op = _hmode[opcode]]==],
     LOADI     = [==[_d_op = 1; _hm_op = _hmode[opcode]]==],
     GLOBAL    = [==[_d_op = 1; _hm_op = _hmode[opcode]]==],
@@ -18,6 +18,7 @@ local baseBodies = {
     GETTABLE  = [==[_d_op = 1; _hm_op = _hmode[opcode]]==],
     GETCELL   = [==[_d_op = 1; _hm_op = _hmode[opcode]]==],
     MOVE      = [==[_d_op = 1; _hm_op = _hmode[opcode]]==],
+    RSEED     = [==[_d_op = 1; _hm_op = _hmode[opcode]]==],
 
     -- Unified Write/Alloc Cluster (`wr`: 5 ops, 100% AST-identical leaves)
     SETGLOBAL = [==[_d_op = 2; _hm_op = _hmode[opcode]]==],
@@ -81,9 +82,9 @@ local baseBodies = {
     CLEAR2    = [==[R[a], R[b] = nil, nil]==],
     CLEAR3    = [==[R[a], R[b], R[c] = nil, nil, nil]==],
     CLEARS    = [==[
-        z = _vst % 65536
+        z = _band(_vst, 65535)
         for x = 1, #a do
-            R[_bxor(a[x], _bxor(z, (x * 4099) % 65536))] = nil
+            R[_bxor(a[x], _bxor(z, _band(x * 4099, 65535)))] = nil
         end
     ]==],
     VSTMIX    = [==[_vst = _bxor(_vst, a)]==],
@@ -96,10 +97,10 @@ local baseBodies = {
         x = nil
     ]==],
     ARGS      = [==[
-        z = _vst % 65536
+        z = _band(_vst, 65535)
         x = { [__COUNT_KEY__] = 0 }
         for d = 1, #b do
-            y = _bxor(b[d], _bxor(z, (d * 4099) % 65536))
+            y = _bxor(b[d], _bxor(z, _band(d * 4099, 65535)))
             x[__COUNT_KEY__] = x[__COUNT_KEY__] + 1
             x[x[__COUNT_KEY__]] = R[y]
         end
@@ -162,13 +163,13 @@ local baseBodies = {
             if y <= R[a + 1] then
                 R[a] = y
                 if b ~= 0 then R[b] = y end
-                pc = _bxor(c, _vst % 65536)
+                pc = _bxor(c, _band(_vst, 65535))
                 _vst = _bxor(_vst, d)
             end
         elseif x == x and y >= R[a + 1] then
             R[a] = y
             if b ~= 0 then R[b] = y end
-            pc = _bxor(c, _vst % 65536)
+            pc = _bxor(c, _band(_vst, 65535))
             _vst = _bxor(_vst, d)
         end
     ]==],
@@ -292,7 +293,7 @@ local operandCounts = {
     NOT = 2, NEG = 2, LEN = 2,
     CLEAR3 = 3, JMP = 3, JFALSE = 3, JTRUE = 3,
     TAILCALL = 2, TAILCALL0 = 2, TAILCALL1 = 2, TAILCALL2 = 2, TAILCALL3 = 2,
-    LOAD = 3, LOADI = 3, GLOBAL = 3, GETUP = 3, GETTABLE = 3, GETCELL = 3, MOVE = 3,
+    LOAD = 3, LOADI = 3, GLOBAL = 3, GETUP = 3, GETTABLE = 3, GETCELL = 3, MOVE = 3, RSEED = 3,
     SETGLOBAL = 3, SETUP = 3, SETTABLE = 3, SETCELL = 3, TABLE = 3,
     RETURN = 3, RETURN0 = 3, RETURN1 = 3, RETURN2 = 3, RETURN3 = 3,
     ADD = 3, SUB = 3, MUL = 3, DIV = 3, IDIV = 3, MOD = 3, POW = 3, CONCAT = 3,
@@ -309,7 +310,7 @@ local operandCounts = {
 }
 
 local slotSpecs = {
-    -- `rd` cluster (7 ops): identical {"pos", "pos", "opt"}
+    -- `rd` cluster (8 ops): identical {"pos", "pos", "opt"}
     LOAD      = {"pos", "pos", "opt"},
     LOADI     = {"pos", "pos", "opt"},
     GLOBAL    = {"pos", "pos", "opt"},
@@ -317,6 +318,7 @@ local slotSpecs = {
     GETTABLE  = {"pos", "pos", "opt"},
     GETCELL   = {"pos", "pos", "opt"},
     MOVE      = {"pos", "pos", "opt"},
+    RSEED     = {"pos", "pos", "opt"},
 
     -- `wr` cluster (5 ops): identical {"pos", "opt", "opt"}
     SETGLOBAL = {"pos", "opt", "opt"},
@@ -468,30 +470,38 @@ local function loop(P, U, Env, R, V)
     local code, K, _pseed = P[__FIELD_code__], P[__FIELD_constants__], P[__FIELD_pseed__] or 0
     __LOOP_LOCALS_INIT__
     local _ln_lp_m = __LOOP_LINE_EXPR__
-    local pc, _dst, _vst, _d_op = 1, __ST_FETCH__, 0, 0
+    local pc, _dst, _vst, _d_op = 1, __ST_FETCH__, __VST_INIT_EXPR__, 0
     __LOOP_REG_LOCALS__
     while _dst ~= 0 do
-        if _dst == __ST_FETCH__ then
-            __FETCH_OPCODE__
-            _d_op = 0
-            if opcode <= __MID_SPLIT__ then
-                _dst = __ST_DISP_LO__
-            else
-                _dst = __ST_DISP_HI__
-            end
-        elseif _dst == __ST_DISP_LO__ or _dst == __ST_DISP_HI__ then
-            if _dst == __ST_DISP_LO__ then
-                _vst = __VST_LO_STEP__
-                __DISPATCH_LO__
-            else
-                _vst = __VST_HI_STEP__
-                __DISPATCH_HI__
-            end
+        if _dst == __ST_DISP_LO__ then
+            _vst = __VST_LO_STEP__
+            __DISPATCH_LO__
             if _d_op ~= 0 then
                 __CLUSTER_EXEC__
                 _d_op = 0
             end
             __FETCH_OPCODE__
+            if opcode <= __MID_SPLIT__ then
+                _dst = __ST_DISP_LO__
+            else
+                _dst = __ST_DISP_HI__
+            end
+        elseif _dst == __ST_DISP_HI__ then
+            _vst = __VST_HI_STEP__
+            __DISPATCH_HI__
+            if _d_op ~= 0 then
+                __CLUSTER_EXEC__
+                _d_op = 0
+            end
+            __FETCH_OPCODE__
+            if opcode <= __MID_SPLIT__ then
+                _dst = __ST_DISP_LO__
+            else
+                _dst = __ST_DISP_HI__
+            end
+        elseif _dst == __ST_FETCH__ then
+            __FETCH_OPCODE__
+            _d_op = 0
             if opcode <= __MID_SPLIT__ then
                 _dst = __ST_DISP_LO__
             else
@@ -504,7 +514,7 @@ local function loop(P, U, Env, R, V)
 end
 
 start = function(P, U, Env, isVararg, params, ...)
-    local R = {}
+    local R = __REG_ALLOC_EXPR__
     local np = #params
     local V
     if not isVararg and np <= 3 then
@@ -559,26 +569,34 @@ end)(__PROTOTYPES__, ...)
 
 local operandVars = { "a", "b", "c", "d" }
 
--- 5 distinct 100% IEEE-754 float64-exact 32-bit unsigned XOR MBA identities over `_im`
-local function formatMbaExpr(v, mbaId)
+-- 5 distinct 2-3 tier IEEE-754 float64-exact 32-bit unsigned XOR MBA identities with per-build constants
+-- When `preXored` is true, `v` has already been XOR-whitened once with `mbaC1`/`mbaC2`, avoiding 2-3x redundant `_bxor` calls in hot loops.
+local function formatMbaExpr(v, mbaId, mbaC1, mbaC2, preXored)
     if mbaId == 1 then
-        return string.format("((%s + _im) - 2 * _band(%s, _im))", v, v)
+        local vx = preXored and v or string.format("_bxor(%s, %d)", v, mbaC1)
+        return string.format("((%s + _im1) - 2 * _band(%s, _im1))", vx, vx)
     elseif mbaId == 2 then
-        return string.format("(__UPV_BOR__(%s, _im) - _band(%s, _im))", v, v)
+        local vx = preXored and v or string.format("_bxor(%s, %d)", v, mbaC2)
+        return string.format("(__UPV_BOR__(%s, _im2) - _band(%s, _im2))", vx, vx)
     elseif mbaId == 3 then
-        return string.format("(2 * __UPV_BOR__(%s, _im) - (%s + _im))", v, v)
+        local vx = preXored and v or string.format("_bxor(%s, %d)", v, mbaC1)
+        return string.format("(2 * __UPV_BOR__(%s, _im1) - (%s + _im1))", vx, vx)
     elseif mbaId == 4 then
-        return string.format("_bxor(%s, _im)", v)
+        local vx = preXored and v or string.format("_bxor(%s, %d)", v, mbaC2)
+        return string.format("(((%s + _im2) - _band(%s, _im2)) - _band(%s, _im2))", vx, vx, vx)
     else
-        return string.format("_bxor(__UPV_BOR__(%s, _im), _band(%s, _im))", v, v)
+        local vx = preXored and v or string.format("_bxor(%s, %d)", v, mbaC1)
+        return string.format("((__UPV_BOR__(%s, _im1) + _band(%s, _im1)) - 2 * _band(%s, _im1))", vx, vx, vx)
     end
 end
 
-local function formatOperandFetch(slots, arity, perm, hasMask, useCbuf, mbaId)
+local function formatOperandFetch(slots, arity, perm, hasMask, useCbuf, mbaId, mbaC1, mbaC2)
     if arity == 0 then
         return nil
     end
     mbaId = mbaId or 1
+    mbaC1 = mbaC1 or 0
+    mbaC2 = mbaC2 or 0
     if not hasMask then
         local lhs, rhs = {}, {}
         for idx = 1, arity do
@@ -591,6 +609,7 @@ local function formatOperandFetch(slots, arity, perm, hasMask, useCbuf, mbaId)
     if useCbuf then
         local lhs1, rhs1 = {}, {}
         local lhs2, rhs2 = {}, {}
+        local mbaConst = (mbaId == 2 or mbaId == 4) and mbaC2 or mbaC1
         for idx = 1, arity do
             local vname = operandVars[idx]
             local slot = perm[idx]
@@ -601,8 +620,9 @@ local function formatOperandFetch(slots, arity, perm, hasMask, useCbuf, mbaId)
             if kind == "raw" then
                 rhs1[idx] = string.format("_arrs[pc - 1][%d]", slot)
             else
-                rhs1[idx] = string.format("__UPV_BRU32__(_cbuf, _base + %d)", off)
-                local mba = formatMbaExpr(vname, mbaId)
+                -- Evaluate `_bxor(..., mbaConst)` exactly ONCE per operand during fetch!
+                rhs1[idx] = string.format("_bxor(__UPV_BRU32__(_cbuf, _base + %d), %d)", off, mbaConst)
+                local mba = formatMbaExpr(vname, mbaId, mbaC1, mbaC2, true)
                 lhs2[#lhs2 + 1] = vname
                 if kind == "pos" then
                     rhs2[#rhs2 + 1] = mba
@@ -625,7 +645,7 @@ local function formatOperandFetch(slots, arity, perm, hasMask, useCbuf, mbaId)
         return line1 .. "\n" .. line2
     end
 
-    -- Masked Lua-table mode (`--target=lua51` with `opts ~= nil`): single table read per operand + 5-way MBA
+    -- Masked Lua-table mode (`--target=lua51` with `opts ~= nil`): single table read per operand + 2-3 tier MBA
     local lhs1, rhs1 = {}, {}
     local lhs2, rhs2 = {}, {}
     for idx = 1, arity do
@@ -635,7 +655,7 @@ local function formatOperandFetch(slots, arity, perm, hasMask, useCbuf, mbaId)
         lhs1[idx] = vname
         rhs1[idx] = "I[" .. tostring(slot) .. "]"
         if kind ~= "raw" then
-            local mba = formatMbaExpr(vname, mbaId)
+            local mba = formatMbaExpr(vname, mbaId, mbaC1, mbaC2)
             lhs2[#lhs2 + 1] = vname
             if kind == "pos" then
                 rhs2[#rhs2 + 1] = mba
@@ -645,7 +665,7 @@ local function formatOperandFetch(slots, arity, perm, hasMask, useCbuf, mbaId)
                 rhs2[#rhs2 + 1] = string.format("(__UPV_TYPE__(%s) == _tnum and %s or %s)", vname, mba, vname)
             elseif kind == "signed" then
                 local negArg = "(-" .. vname .. " - 1)"
-                rhs2[#rhs2 + 1] = string.format("(%s >= 0 and %s or (-%s))", vname, mba, formatMbaExpr(negArg, mbaId))
+                rhs2[#rhs2 + 1] = string.format("(%s >= 0 and %s or (-%s))", vname, mba, formatMbaExpr(negArg, mbaId, mbaC1, mbaC2))
             else
                 rhs2[#rhs2 + 1] = mba
             end
@@ -668,7 +688,7 @@ local function makeQAssign(varExpr, opts)
         return "_q1, _q2 = 0, 0"
     end
     return string.format(
-        "_q1 = _bxor((_gk2() + %s * %d) %% 4294967296, _bxor(_gk4(), _bxor(_pseed, _vst))); _q2 = _bxor((_gk3() + %s * %d + _ln_lp_m) %% 4294967296, _gk1())",
+        "_q1 = _bxor((_k2v + %s * %d) %% 4294967296, _bxor(_k4v, _bxor(_pseed, _vst))); _q2 = _bxor((_k3v + %s * %d + _ln_lp_m) %% 4294967296, _k1v)",
         varExpr, opts.q_m1, varExpr, opts.q_m2
     )
 end
@@ -682,21 +702,23 @@ local function expandBodyMacros(rawBody, opts, isLuau)
     if isLuau then
         out = out:gsub("__TAILCALL_VARARG__", "x, y = R[a], R[b]; return x(__UPV_UNPACK__(y, 1, y[__COUNT_KEY__]))")
         out = out:gsub("__TAILCALL_0__", "return R[a]()")
-        out = out:gsub("__TAILCALL_1__", "z = _vst %% 65536; return R[a](R[_bxor(b[1], _bxor(z, 4099))])")
-        out = out:gsub("__TAILCALL_2__", "z = _vst %% 65536; return R[a](R[_bxor(b[1], _bxor(z, 4099))], R[_bxor(b[2], _bxor(z, 8198))])")
-        out = out:gsub("__TAILCALL_3__", "z = _vst %% 65536; return R[a](R[_bxor(b[1], _bxor(z, 4099))], R[_bxor(b[2], _bxor(z, 8198))], R[_bxor(b[3], _bxor(z, 12297))])")
+        out = out:gsub("__TAILCALL_1__", "z = _band(_vst, 65535); return R[a](R[_bxor(b[1], _bxor(z, 4099))])")
+        out = out:gsub("__TAILCALL_2__", "z = _band(_vst, 65535); return R[a](R[_bxor(b[1], _bxor(z, 4099))], R[_bxor(b[2], _bxor(z, 8198))])")
+        out = out:gsub("__TAILCALL_3__", "z = _band(_vst, 65535); return R[a](R[_bxor(b[1], _bxor(z, 4099))], R[_bxor(b[2], _bxor(z, 8198))], R[_bxor(b[3], _bxor(z, 12297))])")
     else
         out = out:gsub("__TAILCALL_VARARG__", "x, y = R[a], R[b]; if __UPV_GETFENV__ and x == __UPV_GETFENV__ and (y[__COUNT_KEY__] == 0 or y[1] == nil or y[1] == 1) then return Env end; return x(__UPV_UNPACK__(y, 1, y[__COUNT_KEY__]))")
         out = out:gsub("__TAILCALL_0__", "x = R[a]; if __UPV_GETFENV__ and x == __UPV_GETFENV__ then return Env end; return x()")
-        out = out:gsub("__TAILCALL_1__", "z = _vst %% 65536; x = R[a]; y = R[_bxor(b[1], _bxor(z, 4099))]; if __UPV_GETFENV__ and x == __UPV_GETFENV__ and (y == nil or y == 1) then return Env end; return x(y)")
-        out = out:gsub("__TAILCALL_2__", "z = _vst %% 65536; x = R[a]; y = R[_bxor(b[1], _bxor(z, 4099))]; if __UPV_GETFENV__ and x == __UPV_GETFENV__ and (y == nil or y == 1) then return Env end; return x(y, R[_bxor(b[2], _bxor(z, 8198))])")
-        out = out:gsub("__TAILCALL_3__", "z = _vst %% 65536; x = R[a]; y = R[_bxor(b[1], _bxor(z, 4099))]; if __UPV_GETFENV__ and x == __UPV_GETFENV__ and (y == nil or y == 1) then return Env end; return x(y, R[_bxor(b[2], _bxor(z, 8198))], R[_bxor(b[3], _bxor(z, 12297))])")
+        out = out:gsub("__TAILCALL_1__", "z = _band(_vst, 65535); x = R[a]; y = R[_bxor(b[1], _bxor(z, 4099))]; if __UPV_GETFENV__ and x == __UPV_GETFENV__ and (y == nil or y == 1) then return Env end; return x(y)")
+        out = out:gsub("__TAILCALL_2__", "z = _band(_vst, 65535); x = R[a]; y = R[_bxor(b[1], _bxor(z, 4099))]; if __UPV_GETFENV__ and x == __UPV_GETFENV__ and (y == nil or y == 1) then return Env end; return x(y, R[_bxor(b[2], _bxor(z, 8198))])")
+        out = out:gsub("__TAILCALL_3__", "z = _band(_vst, 65535); x = R[a]; y = R[_bxor(b[1], _bxor(z, 4099))]; if __UPV_GETFENV__ and x == __UPV_GETFENV__ and (y == nil or y == 1) then return Env end; return x(y, R[_bxor(b[2], _bxor(z, 8198))], R[_bxor(b[3], _bxor(z, 12297))])")
     end
     return out
 end
 
 local function buildSplitDispatchTrees(layout, opts, isLuau)
     local useCbuf = (opts ~= nil and isLuau)
+    local mbaC1 = (opts and opts.mba_c1) or 0
+    local mbaC2 = (opts and opts.mba_c2) or 0
     local entries = {}
     for name, id in pairs(layout.opcodes) do
         local body = baseBodies[name]
@@ -719,7 +741,7 @@ local function buildSplitDispatchTrees(layout, opts, isLuau)
             or layout.operands
             or {2, 3, 4, 5}
         local mbaId = (layout.opcodeMba and layout.opcodeMba[name]) or ((id % 5) + 1)
-        local fetchLine = formatOperandFetch(slots, arity, perm, opts ~= nil, useCbuf, mbaId)
+        local fetchLine = formatOperandFetch(slots, arity, perm, opts ~= nil, useCbuf, mbaId, mbaC1, mbaC2)
         local fullBody = fetchLine and (fetchLine .. "\n" .. body) or body
 
         entries[#entries + 1] = { id = id, name = name, body = fullBody }
@@ -738,7 +760,7 @@ local function buildSplitDispatchTrees(layout, opts, isLuau)
         local perms = layout.formatPerms
         local bPerm = (perms and perms[(seedId % #perms) + 1]) or layout.operands or {2, 3, 4, 5}
         local bMba = (layout.clusterMba and layout.clusterMba[cname]) or ((seedId % 5) + 1)
-        local bFetch = formatOperandFetch(bSlots, 3, bPerm, opts ~= nil, useCbuf, bMba)
+        local bFetch = formatOperandFetch(bSlots, 3, bPerm, opts ~= nil, useCbuf, bMba, mbaC1, mbaC2)
         local bLine = "_d_op = " .. tostring(bogOp) .. "; _hm_op = _hmode[opcode]"
         return bFetch and (bFetch .. "\n" .. bLine) or bLine
     end
@@ -784,7 +806,7 @@ local function buildClusterExec(layout, opts, isLuau)
     local cbr = layout.clusters.br
     local ccl = layout.clusters.call
 
-    -- 1. Unified Read Cluster (`rd`: LOAD, LOADI, GLOBAL, GETUP, GETTABLE, GETCELL, MOVE)
+    -- 1. Unified Read Cluster (`rd`: LOAD, LOADI, GLOBAL, GETUP, GETTABLE, GETCELL, MOVE, RSEED)
     local rdItems = {
         { m = crd.LOAD,     expr = makeQAssign("b", opts) .. "; R[a] = K(b, _q1, _q2)" },
         { m = crd.LOADI,    expr = "R[a] = b" },
@@ -793,6 +815,7 @@ local function buildClusterExec(layout, opts, isLuau)
         { m = crd.GETTABLE, expr = "R[a] = R[b][R[c]]" },
         { m = crd.GETCELL,  expr = "R[a] = R[b][1]" },
         { m = crd.MOVE,     expr = "R[a] = R[b]" },
+        { m = crd.RSEED,    expr = "R[a] = _band(_bxor(_pseed, _hsalt + _ln_base + b), 65535)" },
     }
     table.sort(rdItems, function(x, y) return x.m < y.m end)
     local rdLines = {}
@@ -825,8 +848,8 @@ local function buildClusterExec(layout, opts, isLuau)
     end
 
     -- 3. Unified Branch Cluster (`br`: JMP, JTRUE, JFALSE) with `_jkey` + basic-block `_vst`-coupled jump targets + `_vst` fixup!
-    local jmpDecodeA = opts and "_bxor(a, _bxor(_jkey, _vst % 65536))" or "_bxor(a, _vst % 65536)"
-    local jmpDecodeB = opts and "_bxor(b, _bxor(_jkey, _vst % 65536))" or "_bxor(b, _vst % 65536)"
+    local jmpDecodeA = opts and "_bxor(a, _bxor(_jkey, _band(_vst, 65535)))" or "_bxor(a, _band(_vst, 65535))"
+    local jmpDecodeB = opts and "_bxor(b, _bxor(_jkey, _band(_vst, 65535)))" or "_bxor(b, _band(_vst, 65535))"
     local brBlock = string.format([=[
 if _hm_op == %d then
     pc = %s
@@ -858,9 +881,9 @@ end]=], cbr.JMP, jmpDecodeA, cbr.JTRUE, jmpDecodeB)
     local callItems = {
         { m = ccl.CALL,  expr = "x, y = R[b], R[c]; " .. mkCallBranch("x(__UPV_UNPACK__(y, 1, y[__COUNT_KEY__]))", true, 0) },
         { m = ccl.CALL0, expr = "x = R[b]; " .. mkCallBranch("x()", false, 0) },
-        { m = ccl.CALL1, expr = "z = _vst % 65536; x = R[b]; y = R[_bxor(c[1], _bxor(z, 4099))]; " .. mkCallBranch("x(y)", false, 1) },
-        { m = ccl.CALL2, expr = "z = _vst % 65536; x = R[b]; y = R[_bxor(c[1], _bxor(z, 4099))]; " .. mkCallBranch("x(y, R[_bxor(c[2], _bxor(z, 8198))])", false, 2) },
-        { m = ccl.CALL3, expr = "z = _vst % 65536; x = R[b]; y = R[_bxor(c[1], _bxor(z, 4099))]; " .. mkCallBranch("x(y, R[_bxor(c[2], _bxor(z, 8198))], R[_bxor(c[3], _bxor(z, 12297))])", false, 3) },
+        { m = ccl.CALL1, expr = "z = _band(_vst, 65535); x = R[b]; y = R[_bxor(c[1], _bxor(z, 4099))]; " .. mkCallBranch("x(y)", false, 1) },
+        { m = ccl.CALL2, expr = "z = _band(_vst, 65535); x = R[b]; y = R[_bxor(c[1], _bxor(z, 4099))]; " .. mkCallBranch("x(y, R[_bxor(c[2], _bxor(z, 8198))])", false, 2) },
+        { m = ccl.CALL3, expr = "z = _band(_vst, 65535); x = R[b]; y = R[_bxor(c[1], _bxor(z, 4099))]; " .. mkCallBranch("x(y, R[_bxor(c[2], _bxor(z, 8198))], R[_bxor(c[3], _bxor(z, 12297))])", false, 3) },
     }
     table.sort(callItems, function(x, y) return x.m < y.m end)
     local callLines = {}
@@ -909,6 +932,7 @@ function Runtime.build(layout, opts)
     local fetchOpcode
     local loopLineExpr
     local vstLoStep, vstHiStep
+    local vstInitExpr, regAllocExpr
     local makeWrapperBody, entryEnvExpr
 
     if isLuau then
@@ -989,19 +1013,32 @@ end]=],
             opts.plcg_m, opts.plcg_c
         )
 
-        if useCbuf then
-            loopLocalsInit = "local _cbuf, _arrs, _ikey, _jkey = code[1], code[2], code[0] or 0, code[-1] or 0"
-            loopRegLocals = "local _base, _w0, opcode, a, b, c, d, x, y, z, _im, _hm_op, _q1, _q2"
-            fetchOpcode = string.format(
-                "_base = (pc - 1) * 20; _im = _bxor(_ikey, _bxor((pc * %d) %% 65536, _vst %% 128)); _w0 = __UPV_BRU32__(_cbuf, _base); pc = pc + 1; opcode = _op_perm[_bxor(_w0 %% 256, _im %% 256)]",
-                opts.pc_mul
+        local mbaC1 = opts.mba_c1 or 0
+        local mbaC2 = opts.mba_c2 or 0
+        local vstMask = opts.vst_init_mask or 0
+        if opts.wm_carrier then
+            vstInitExpr = string.format(
+                "_bxor(_k1v, _bxor(_k3v, _bxor(__WM_COMP_%08x__, _bxor(__WM_C0__, _bxor(__WM_C1__, __WM_C2__)))))",
+                vstMask
             )
         else
-            loopLocalsInit = "local _ikey, _jkey = code[0] or 0, code[-1] or 0"
-            loopRegLocals = "local I, opcode, a, b, c, d, x, y, z, _im, _hm_op, _q1, _q2"
+            vstInitExpr = string.format("_bxor(_k1v, _bxor(_k3v, %d))", vstMask)
+        end
+        regAllocExpr = isLuau and "__UPV_TCREATE__(P[__FIELD_maxRegister__])" or "{}"
+
+        if useCbuf then
+            loopLocalsInit = "local _cbuf, _arrs, _ikey, _jkey = code[1], code[2], code[0] or 0, code[-1] or 0\n    local _k1v, _k2v, _k3v, _k4v = _gk1(), _gk2(), _gk3(), _gk4()"
+            loopRegLocals = "local _base, _w0, opcode, a, b, c, d, x, y, z, _im, _im1, _im2, _hm_op, _q1, _q2"
             fetchOpcode = string.format(
-                "I = code[pc]; _im = _bxor(_ikey, _bxor((pc * %d) %% 65536, _vst %% 128)); pc = pc + 1; opcode = _op_perm[_bxor(I[1], _im %% 256)]",
-                opts.pc_mul
+                "_base = (pc - 1) * 20; _im = _bxor(_ikey, _bxor(_band(pc * %d, 65535), _band(_vst, 127))); _im1 = _bxor(_im, %d); _im2 = _bxor(_im, %d); _w0 = __UPV_BRU32__(_cbuf, _base); pc = pc + 1; opcode = _op_perm[_bxor(_band(_w0, 255), _band(_im, 255))]",
+                opts.pc_mul, mbaC1, mbaC2
+            )
+        else
+            loopLocalsInit = "local _ikey, _jkey = code[0] or 0, code[-1] or 0\n    local _k1v, _k2v, _k3v, _k4v = _gk1(), _gk2(), _gk3(), _gk4()"
+            loopRegLocals = "local I, opcode, a, b, c, d, x, y, z, _im, _im1, _im2, _hm_op, _q1, _q2"
+            fetchOpcode = string.format(
+                "I = code[pc]; _im = _bxor(_ikey, _bxor(_band(pc * %d, 65535), _band(_vst, 127))); _im1 = _bxor(_im, %d); _im2 = _bxor(_im, %d); pc = pc + 1; opcode = _op_perm[_bxor(I[1], _band(_im, 255))]",
+                opts.pc_mul, mbaC1, mbaC2
             )
         end
         loopLineExpr = string.format(
@@ -1022,10 +1059,22 @@ local _bxor = (bit32 and bit32.bxor) or function(u, v)
     end
     return r
 end
+local _band = (bit32 and bit32.band) or function(u, v)
+    local r, p = 0, 1
+    u, v = __UPV_MFLR__((u or 0) % 4294967296), __UPV_MFLR__((v or 0) % 4294967296)
+    while u > 0 and v > 0 do
+        local ru, rv = u % 2, v % 2
+        if ru == 1 and rv == 1 then r = r + p end
+        u, v, p = (u - ru) / 2, (v - rv) / 2, p * 2
+    end
+    return r
+end
 local _rshift = (bit32 and bit32.rshift) or function(u, k)
     return __UPV_MFLR__(__UPV_MFLR__((u or 0) % 4294967296) / (2 ^ k))
 end]=]
         regClosuresInit = 'setmetatable({}, { __mode = "k" })'
+        vstInitExpr = "0"
+        regAllocExpr = "{}"
 
         local plainPairs = {}
         local sortedIds = {}
@@ -1057,6 +1106,8 @@ end]=]
     source = source:gsub("__ST_DISP_HI__", function() return tostring(stDispHi) end)
     source = source:gsub("__VST_LO_STEP__", function() return vstLoStep end)
     source = source:gsub("__VST_HI_STEP__", function() return vstHiStep end)
+    source = source:gsub("__VST_INIT_EXPR__", function() return vstInitExpr end)
+    source = source:gsub("__REG_ALLOC_EXPR__", function() return regAllocExpr end)
     source = source:gsub("__DISPATCH_LO__", function() return indent(treeLo, "                ") end)
     source = source:gsub("__DISPATCH_HI__", function() return indent(treeHi, "                ") end)
     source = source:gsub("__CLUSTER_EXEC__", function() return indent(clusterExec, "                ") end)

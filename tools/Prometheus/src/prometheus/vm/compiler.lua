@@ -46,6 +46,7 @@ local OP_FORPREP = opcodes.FORPREP
 local OP_FORCHECK = opcodes.FORCHECK
 local OP_FORLOOP = opcodes.FORLOOP
 local OP_VSTMIX = opcodes.VSTMIX
+local OP_RSEED = opcodes.RSEED
 
 local OP_LOAD_GETTABLE = SUPER.LOAD_GETTABLE
 local OP_LOAD_SETTABLE = SUPER.LOAD_SETTABLE
@@ -335,7 +336,7 @@ local function scrambleCFG(proto)
     local canPolyglot = (tier == 'full' and #blocks >= 3)
     local injectOpaque = canPolyglot or (tier == 'full' and count >= 22 and count <= 150 and #blocks >= 2)
     local rA, rB
-    local c1, c2, c3, c4
+    local c1, c2, c3, c4, c8
     local deadCount = 0
     local maxPredicates = 0
     local polyPredicates = 0
@@ -351,6 +352,7 @@ local function scrambleCFG(proto)
         c2 = addConst(2)
         c3 = addConst(3)
         c4 = addConst(4)
+        c8 = addConst(8)
 
         if canPolyglot then
             if count >= 32 and count <= 150 then
@@ -484,9 +486,10 @@ local function scrambleCFG(proto)
                 dTarget = nextDeadId()
             end
             local pKind = math.random(1, 3)
+            local rSalt = math.random(17, 65000)
             if pKind == 1 then
-                local ck = addConst(math.random(41, 9973))
-                emitted[#emitted + 1] = {OP_LOAD, rA, ck}
+                -- Runtime-bound quadratic residue mod 4: (x^2) % 4 == 3 is ALWAYS false for every integer x
+                emitted[#emitted + 1] = {OP_RSEED, rA, rSalt}
                 emitted[#emitted + 1] = {OP_MUL, rA, rA, rA}
                 emitted[#emitted + 1] = {OP_LOAD, rB, c4}
                 emitted[#emitted + 1] = {OP_MOD, rA, rA, rB}
@@ -495,8 +498,8 @@ local function scrambleCFG(proto)
                 emitted[#emitted + 1] = {OP_CLEAR, rB}
                 emitted[#emitted + 1] = {OP_JTRUE, rA, 0, _targetId = dTarget, _polyDelta = polyDelta}
             elseif pKind == 2 then
-                local ck = addConst(math.random(37, 8191))
-                emitted[#emitted + 1] = {OP_LOAD, rA, ck}
+                -- Runtime-bound consecutive product parity: (x^2 + x) % 2 < 1 is ALWAYS true for every integer x
+                emitted[#emitted + 1] = {OP_RSEED, rA, rSalt}
                 emitted[#emitted + 1] = {OP_MUL, rB, rA, rA}
                 emitted[#emitted + 1] = {OP_ADD, rA, rB, rA}
                 emitted[#emitted + 1] = {OP_LOAD, rB, c2}
@@ -506,18 +509,18 @@ local function scrambleCFG(proto)
                 emitted[#emitted + 1] = {OP_CLEAR, rB}
                 emitted[#emitted + 1] = {OP_JFALSE, rA, 0, _targetId = dTarget, _polyDelta = polyDelta}
             else
-                local v1 = math.random(53, 4093)
-                local v2 = v1 + math.random(7, 509)
-                local ck1 = addConst(v1)
-                local ck2 = addConst(v2)
-                emitted[#emitted + 1] = {OP_LOAD, rA, ck1}
-                emitted[#emitted + 1] = {OP_LOAD, rB, ck2}
-                emitted[#emitted + 1] = {OP_SUB, rA, rA, rB}
-                emitted[#emitted + 1] = {OP_MUL, rA, rA, rA}
+                -- Runtime-bound odd square mod 8: ((2*x + 1)^2) % 8 == 1 is ALWAYS true for every integer x
+                emitted[#emitted + 1] = {OP_RSEED, rA, rSalt}
+                emitted[#emitted + 1] = {OP_ADD, rA, rA, rA}
                 emitted[#emitted + 1] = {OP_LOAD, rB, c1}
-                emitted[#emitted + 1] = {OP_LT, rA, rA, rB}
+                emitted[#emitted + 1] = {OP_ADD, rA, rA, rB}
+                emitted[#emitted + 1] = {OP_MUL, rA, rA, rA}
+                emitted[#emitted + 1] = {OP_LOAD, rB, c8}
+                emitted[#emitted + 1] = {OP_MOD, rA, rA, rB}
+                emitted[#emitted + 1] = {OP_LOAD, rB, c1}
+                emitted[#emitted + 1] = {OP_EQ, rA, rA, rB}
                 emitted[#emitted + 1] = {OP_CLEAR, rB}
-                emitted[#emitted + 1] = {OP_JTRUE, rA, 0, _targetId = dTarget, _polyDelta = polyDelta}
+                emitted[#emitted + 1] = {OP_JFALSE, rA, 0, _targetId = dTarget, _polyDelta = polyDelta}
             end
         end
 
@@ -650,9 +653,10 @@ local function assignRollingVst(proto, compileOpts)
         end
     end
 
+    local initVst = (compileOpts and compileOpts.init_vst) or 0
     local rngState = pSeed
-    local usedStates = {[0] = true}
-    local blockVst = {[1] = 0}
+    local usedStates = {[initVst] = true}
+    local blockVst = {[1] = initVst}
     for pc = 2, nFinal do
         if fLeader[pc] then
             repeat
@@ -673,7 +677,7 @@ local function assignRollingVst(proto, compileOpts)
     local rawBranchTargets = {}
     local branchPolyDeltas = {}
     local polyglotCount = 0
-    local curVst = 0
+    local curVst = initVst
 
     for pc = 1, nFinal do
         if blockVst[pc] ~= nil then
@@ -768,7 +772,7 @@ local function assignRollingVst(proto, compileOpts)
     end
 
     -- 5. Verify v11.0 path-sensitive `fetchVst` convergence invariants across all fallthrough & branch edges.
-    assert(fetchVst[1] == 0, 'v11 fetchVst invariant violated at PC 1')
+    assert(fetchVst[1] == initVst, 'v11 fetchVst invariant violated at PC 1')
     for pc = 1, nFinal do
         local ins = finalCode[pc]
         local op = ins[1]
@@ -1004,7 +1008,7 @@ end
 local Compiler = {}
 Compiler.__index = Compiler
 
-function Compiler:new(analysis, node, parent, vmMode)
+function Compiler:new(analysis, node, parent, vmMode, isLuau)
     local mode = vmMode or 'normal'
     local isNoVirt = (mode == 'no_virtualize')
     local isJit = (mode == 'jit' or mode == 'jit_max' or isNoVirt)
@@ -1021,10 +1025,12 @@ function Compiler:new(analysis, node, parent, vmMode)
     if not parent then
         rootProto.nativeSources = {}
     end
+    local effIsLuau = (isLuau ~= nil) and isLuau or (parent and parent.isLuau) or false
     local compiler = setmetatable({
         analysis = analysis, owner = node.body.scope, parent = parent,
         proto = proto,
         rootProto = rootProto,
+        isLuau = effIsLuau,
         locals = {}, upvalues = {}, constantIds = {}, registers = {}, freeRegisters = {},
         scopeStack = {}, loops = {},
     }, self)
@@ -1234,14 +1240,15 @@ function Compiler:functionLiteral(node, vmMode)
     if not inheritMode and self.proto.jitMax then
         inheritMode = self.proto.noVirtualize and 'no_virtualize' or 'jit_max'
     end
-    local child = Compiler:new(self.analysis, node, self, inheritMode)
+    local child = Compiler:new(self.analysis, node, self, inheritMode, self.isLuau)
     local proto = child:finish(node)
     if proto.noVirtualize and #proto.captures == 0 and okUnparser and Unparser and not nodeHasMacroGlobal(node) then
+        local luaVer = self.isLuau and 'LuaU' or 'Lua51'
         local okSrc, rawExpr = pcall(function()
-            local s = Unparser:new({ LuaVersion = 'Lua51', PrettyPrint = false }):unparseExpression(node, 0)
+            local s = Unparser:new({ LuaVersion = luaVer, PrettyPrint = false }):unparseExpression(node, 0)
             local flat = s:gsub('[\r\n]+', ' ')
             if okParser and Parser then
-                Parser:new({ LuaVersion = 'Lua51' }):parse('return ' .. flat, 'nv_check')
+                Parser:new({ LuaVersion = luaVer }):parse('return ' .. flat, 'nv_check')
             end
             return flat
         end)
@@ -1262,7 +1269,8 @@ function Compiler:functionLiteral(node, vmMode)
 end
 
 function Compiler:compile(ast, compileOpts)
-    local compiler = Compiler:new(analyze(ast), ast)
+    local isLuau = compileOpts and compileOpts.is_luau or false
+    local compiler = Compiler:new(analyze(ast), ast, nil, nil, isLuau)
     local optimized = optimize(compiler:finish(ast))
     return fuseSuperInstructions(optimized, compileOpts)
 end

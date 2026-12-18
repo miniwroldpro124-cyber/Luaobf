@@ -89,6 +89,7 @@ do
     local _fireC = nil
     local _invokeC = nil
     local _getSvcC = nil
+    local _ffcC = nil
 
     local function _bindPrimitives()
         local g = game
@@ -104,12 +105,24 @@ do
         if okGs and _isNativeC(gs) then
             _getSvcC = gs
         end
+        local okFfc, ffc = _pcall(function()
+            return g.FindFirstChild
+        end)
+        if okFfc and _isNativeC(ffc) then
+            _ffcC = ffc
+        end
         if Instance and _type(Instance.new) == "function" and _isNativeC(Instance.new) then
             local okRe, re = _pcall(Instance.new, "RemoteEvent")
             if okRe and re ~= nil then
                 local okFs, fs = _pcall(function() return re.FireServer end)
                 if okFs and _isNativeC(fs) then
                     _fireC = fs
+                end
+                if _ffcC == nil then
+                    local okRf2, rf2 = _pcall(function() return re.FindFirstChild end)
+                    if okRf2 and _isNativeC(rf2) then
+                        _ffcC = rf2
+                    end
                 end
                 _pcall(function() re:Destroy() end)
             end
@@ -131,6 +144,12 @@ do
         if not _checkNamecallClean(game) then
             return false
         end
+        if _getSvcC ~= nil and not _isNativeC(_getSvcC) then
+            return false
+        end
+        if _ffcC ~= nil and not _isNativeC(_ffcC) then
+            return false
+        end
         if _fireC ~= nil and not _isNativeC(_fireC) then
             return false
         end
@@ -141,6 +160,9 @@ do
     end
 
     function _Shield.getService(serviceName)
+        if not _Shield.isClean() then
+            return nil
+        end
         local g = _safeClone(game)
         if g == nil then
             return nil
@@ -151,10 +173,13 @@ do
                 return _safeClone(svc)
             end
         end
-        local okF, svcF = _pcall(function()
-            return g:GetService(serviceName)
-        end)
-        return okF and _safeClone(svcF) or nil
+        local okM, gs = _pcall(function() return g.GetService end)
+        if okM and _isNativeC(gs) then
+            _getSvcC = gs
+            local okF, svcF = _pcall(gs, g, serviceName)
+            return okF and _safeClone(svcF) or nil
+        end
+        return nil
     end
 
     function _Shield.fireServer(remote, ...)
@@ -220,15 +245,29 @@ do
                 end
                 seg = _char(table.unpack(bytes, 1, #bytes))
             end
-            local okCh, nxt = _pcall(function()
-                return cur:FindFirstChild(seg)
-            end)
+            local ffc = _ffcC
+            if ffc == nil then
+                local okM, m = _pcall(function() return cur.FindFirstChild end)
+                if okM and _isNativeC(m) then
+                    ffc = m
+                    _ffcC = m
+                end
+            elseif not _isNativeC(ffc) then
+                return nil
+            end
+            if ffc == nil then
+                return nil
+            end
+            local okCh, nxt = _pcall(ffc, cur, seg)
             if not okCh or nxt == nil then
                 return nil
             end
             cur = _safeClone(nxt)
         end
         return cur
+    end
+    if table and _type(table.freeze) == "function" then
+        _pcall(table.freeze, _Shield)
     end
 end
 
